@@ -777,7 +777,7 @@ function Start-MainWindow($Theme, [string]$ScriptPath, [string]$ConfigFile, [str
     if (-not $Shot) { Assert-UiAdmin $ScriptPath $ConfigFile }
     Initialize-MainWindow $T $ConfigFile
     $form = New-UiForm $(if ($T.Title) { $T.Title } else { 'Hyper-V' }) 360 300 $T.Back $script:MfBody
-    $form.FormBorderStyle = 'FixedSingle'; $form.MaximizeBox = $false; $form.TopMost = $true
+    $form.FormBorderStyle = 'FixedSingle'; $form.MaximizeBox = $false
     Set-MainChrome $form
     $panel = New-Object System.Windows.Forms.Panel
     $panel.Dock = 'Fill'; $panel.AutoScroll = $true; $panel.BackColor = $T.Back
