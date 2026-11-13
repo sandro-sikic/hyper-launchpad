@@ -248,6 +248,7 @@ $script:MSettingGroups = @(
         @{ Key = 'RdpWaitSeconds'; Type = 'number'; Min = 10; Max = 1800; Label = 'Wait for the VM to boot (seconds)'; Desc = 'How long to wait for Remote Desktop or SSH to answer before giving up.' }
     ) },
     @{ Title = 'SSH'; Items = @(
+        @{ Key = 'SshTerminal'; Type = 'dropdown'; Label = 'Terminal'; Desc = 'The terminal the SSH button opens. Only the terminals found on this computer are listed. They open with this app''s administrator rights, so Windows Terminal shows Administrator in its title.' },
         @{ Key = 'SshUser'; Type = 'text'; Label = 'User name'; Desc = 'Default SSH user. Leave empty to let ssh use your Windows user name. A VM can have its own (Edit).' },
         @{ Key = 'SshPort'; Type = 'number'; Min = 1; Max = 65535; Label = 'Port'; Desc = 'Default SSH port, normally 22.' },
         @{ Key = 'SshKeyFile'; Type = 'text'; Label = 'Private key file'; Desc = 'Optional key passed to ssh -i. Leave empty to use your default keys or ssh-agent.' },
@@ -325,6 +326,66 @@ function Save-MainField($Field) {
 # Fields that were typed in but not left yet (for example when you press Back or close the window right away)
 function Save-MainPendingFields {
     foreach ($field in $script:MSettingFields) { if (-not $field.IsDisposed) { Save-MainField $field } }
+}
+
+# The terminals for the drop-down: Auto, every installed terminal, and (so the page shows what is really saved)
+# the saved one when it is not installed any more. Each option is @(value, caption).
+function Get-MainTerminalOptions([string]$Saved) {
+    $installed = @(Get-HvmTerminals)
+    $options = @()
+    $options += , @('auto', 'Auto')
+    foreach ($t in $installed) { $options += , @($t.Id, $t.Name) }
+    if ($Saved -and $Saved -ne 'auto' -and ($installed.Id -notcontains $Saved)) {
+        $name = @(Get-HvmTerminalCatalog | Where-Object { $_.Id -eq $Saved } | ForEach-Object { $_.Name })[0]
+        $options += , @($Saved, "$(if ($name) { $name } else { $Saved }) (not installed)")
+    }
+    , $options
+}
+
+# A drop-down in the theme colors: a button showing the chosen caption that opens a list of the options.
+# $Options are @(value, caption); $OnChange gets the chosen value. Returns the button (its Tag holds the current Value).
+function New-MainDropdown([int]$X, [int]$Y, [int]$W, $Options, [string]$Selected, [scriptblock]$OnChange) {
+    $T = $script:MT
+    $hit = @($Options | Where-Object { $_[0] -eq $Selected })[0]
+    if (-not $hit) { $hit = @($Options)[0] }
+    $border = if ($T.Outline) { $T.Border } else { $T.Border }
+    $face = New-UiBtn $hit[1] $X $Y $W 36 $T.Field $T.Text $T.RadiusInput $true $script:MfBody $border $T.Back -Left
+    $face.Icon = ConvertTo-MainGlyph $script:Glyph.Down
+    $face.IconFont = $script:MfIconSmall
+    $face.Tag = @{ Value = $hit[0]; Options = @($Options); OnChange = $OnChange }
+    $face.Add_Click({
+        $button = $this
+        $theme = $script:MT
+        $options = $button.Tag.Options
+        $rowH = 32
+        $pop = New-Object System.Windows.Forms.Form
+        $pop.FormBorderStyle = 'None'; $pop.ShowInTaskbar = $false; $pop.StartPosition = 'Manual'
+        $pop.BackColor = $theme.Border; $pop.Padding = New-Object System.Windows.Forms.Padding(1)
+        $pop.Size = New-Object System.Drawing.Size($button.Width, ($options.Count * $rowH + 2))
+        $below = $button.PointToScreen((New-Object System.Drawing.Point(0, ($button.Height + 2))))
+        $area = [System.Windows.Forms.Screen]::FromControl($button).WorkingArea
+        # open upwards when the list would run off the bottom of the screen
+        $pop.Location = if ($below.Y + $pop.Height -gt $area.Bottom) { $button.PointToScreen((New-Object System.Drawing.Point(0, (-2 - $pop.Height)))) } else { $below }
+        $y = 1
+        foreach ($option in $options) {
+            $on = ($option[0] -eq $button.Tag.Value)
+            $fill = if ($on) { $theme.Accent } else { $theme.Field }
+            $fore = if ($on) { $theme.AccentFg } else { $theme.Text }
+            $row = New-UiBtn $option[1] 1 $y ($button.Width - 2) $rowH $fill $fore 0 $true $script:MfBody $null $theme.Field -Left
+            $row.Tag = @{ Face = $button; Option = $option; Pop = $pop }
+            $row.Add_Click({
+                $t = $this.Tag
+                $t.Face.Text = $t.Option[1]; $t.Face.Tag.Value = $t.Option[0]; $t.Face.Invalidate()
+                $t.Pop.Close()
+                & $t.Face.Tag.OnChange $t.Option[0]
+            })
+            $pop.Controls.Add($row)
+            $y += $rowH
+        }
+        $pop.Add_Deactivate({ $this.Close() })       # a click anywhere else closes the list
+        $pop.Show($button.FindForm())
+    })
+    $face
 }
 
 function Set-MainChoiceLook($Button, [bool]$On) {
@@ -413,6 +474,14 @@ function Build-MainSettings($Panel, [int]$cx, [int]$cw) {
                     }
                     $script:MSettingChoices[$item.Key] = $buttons
                     $cy += 34 + 16
+                } elseif ($item.Type -eq 'dropdown') {
+                    $settingKey = $item.Key
+                    $dropdown = New-MainDropdown $cx $cy ($cw - 96) (Get-MainTerminalOptions "$value") "$value" ({ param($v) Save-MainSetting $settingKey $v }.GetNewClosure())
+                    $Panel.Controls.Add($dropdown)
+                    $rescan = New-UiBtn 'Rescan' ($cx + $cw - 88) $cy 88 $dropdown.Height $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfBody $border $T.Back
+                    $rescan.Add_Click({ Build-MainSettings $script:MSettingsPanel $script:MSettingsX $script:MSettingsW; Set-MainStatus 'Terminals scanned' })
+                    $Panel.Controls.Add($rescan)
+                    $cy += $dropdown.Height + 16
                 } else {
                     $field = New-MainField $cx $cy $cw "$value"
                     $field.Tag = @{ Key = $item.Key; Type = $item.Type; Min = $item.Min; Max = $item.Max }

@@ -502,7 +502,7 @@ function Show-UiError([string]$Message) {
 
 function Connect-UiCustomSsh($Item) {
     if ("$($Item.User)" -match '[\s"@]') { throw "The user name '$($Item.User)' cannot be used for SSH (no spaces, quotes or @). Edit the connection." }
-    Connect-HvmSsh $Item.Address $Item.User $Item.Port $Item.KeyFile ([bool]$Item.ForwardAgent)
+    Connect-HvmSsh $Item.Address $Item.User $Item.Port $Item.KeyFile ([bool]$Item.ForwardAgent) (Get-HvmConfig $script:UiConfig).SshTerminal
 }
 
 function Connect-UiCustom($Item) {
