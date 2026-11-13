@@ -2,7 +2,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Removes the copy of Hyper-V Manager that tools\Install-HyperVManager.ps1 installed.
+    Removes the copy of Hyper-V Manager that src\tools\Install-HyperVManager.ps1 installed.
 
 .PARAMETER InstallDir
     The program folder. Default: %ProgramFiles%\HyperVManager.
@@ -29,9 +29,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-if ($RemoveCertificate -and (Test-Path -LiteralPath (Join-Path $InstallDir 'HyperVManager.Core.ps1'))) {
-    . (Join-Path $InstallDir 'HyperVManager.Platform.ps1')
-    . (Join-Path $InstallDir 'HyperVManager.Core.ps1')
+if ($RemoveCertificate -and (Test-Path -LiteralPath (Join-Path $InstallDir 'src\HyperVManager.Core.ps1'))) {
+    . (Join-Path $InstallDir 'src\HyperVManager.Platform.ps1')
+    . (Join-Path $InstallDir 'src\HyperVManager.Core.ps1')
     $n = Remove-HvmSigningCert
     Write-Host "Removed $n signing certificate(s)."
 }

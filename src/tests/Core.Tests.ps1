@@ -44,7 +44,7 @@ Describe 'Get-HvmDefaultConfig' {
         $c.SshTerminal | Should -Be 'auto'
         $c.RequireSecurePreLaunch | Should -BeFalse
     }
-    It 'points at config.json next to the scripts' {
+    It 'points at config.json' {
         (Get-HvmDefaultConfig).ConfigFile | Should -Be (Get-HvmConfigPath)
         Get-HvmConfigPath | Should -BeLike '*config.json'
     }
@@ -1285,17 +1285,17 @@ Describe 'Stop-HvmVm' {
 }
 
 Describe 'Get-HvmConfigPath' {
-    It 'is config.json next to the scripts when they are not under Program Files' {
-        Get-HvmConfigPath 'D:\tools\hvm' | Should -Be 'D:\tools\hvm\config.json'
+    It 'is config.json above the scripts folder when they are not under Program Files' {
+        Get-HvmConfigPath 'D:\tools\hvm\src' | Should -Be 'D:\tools\hvm\config.json'
     }
     It 'is in ProgramData for an installed copy, also from a subfolder' {
         $root = Join-Path $env:ProgramFiles 'HyperVManager'
         $expected = Join-Path $env:ProgramData 'HyperVManager\config.json'
-        Get-HvmConfigPath $root | Should -Be $expected
-        Get-HvmConfigPath (Join-Path $root 'ui') | Should -Be $expected
+        Get-HvmConfigPath (Join-Path $root 'src') | Should -Be $expected
+        Get-HvmConfigPath (Join-Path $root 'src\ui') | Should -Be $expected
     }
     It 'does not mistake a sibling folder that starts with the same letters' {
-        Get-HvmConfigPath ($env:ProgramFiles + ' Tools\app') | Should -Be (($env:ProgramFiles + ' Tools\app') + '\config.json')
+        Get-HvmConfigPath ($env:ProgramFiles + ' Tools\app\src') | Should -Be (($env:ProgramFiles + ' Tools\app') + '\config.json')
     }
     It 'also treats the 32-bit Program Files as installed' {
         $x86 = ${env:ProgramFiles(x86)}

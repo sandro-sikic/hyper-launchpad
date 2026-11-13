@@ -23,7 +23,7 @@ Double-click `Hyper-V Manager.bat`. Starting it again brings the running window 
 
 ## Settings and data
 
-Everything is in one file, `config.json`, next to the scripts (created on first run). It is written by the window;
+Everything is in one file, `config.json`, in the repository root next to `Hyper-V Manager.bat` (created on first run). It is written by the window;
 you can also edit it by hand while the app is closed.
 
 | Section       | What it holds |
@@ -42,9 +42,9 @@ The app runs as administrator, and so does everything it loads: its scripts, `co
 named in it. In a folder your normal account can write to, any program running as you could change those files and
 have its code run as administrator.
 
-- **Install it protected:** from an elevated PowerShell run `tools\Install-HyperVManager.ps1`. It copies the program to
+- **Install it protected:** from an elevated PowerShell run `src\tools\Install-HyperVManager.ps1`. It copies the program to
   `Program Files\HyperVManager` and keeps `config.json` in `%ProgramData%\HyperVManager`; both can only be changed by
-  administrators. `tools\Uninstall-HyperVManager.ps1` undoes it (`-RemoveSettings`, `-RemoveCertificate`).
+  administrators. `src\tools\Uninstall-HyperVManager.ps1` undoes it (`-RemoveSettings`, `-RemoveCertificate`).
 - **Settings > Security** shows whether this copy is protected, and has *Only run protected pre-launch scripts*
   (refuses a script, or a script folder, that non-administrators can change).
 - **Remote Desktop signing** makes this PC trust a local certificate (`CN=GPU-P Launcher (local RDP signing)`) so
@@ -58,7 +58,7 @@ The tests need **PowerShell 7** (`pwsh`) and **Pester 5** (Windows ships Pester 
 
 ```powershell
 Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser -SkipPublisherCheck
-pwsh -File tests\Run-Tests.ps1
+pwsh -File src\tests\Run-Tests.ps1
 ```
 
 All tests must pass and coverage of `HyperVManager.Core.ps1`, `HyperVManager.Platform.ps1` and
@@ -66,12 +66,16 @@ All tests must pass and coverage of `HyperVManager.Core.ps1`, `HyperVManager.Pla
 
 ## Layout
 
-| File | What it is |
+The repository root holds only `Hyper-V Manager.bat` (the launcher), this README, `config.json` (your settings,
+not committed), the git files (`.gitignore`, `.gitattributes`, `.githooks\`) and the `src` folder:
+
+| Path (in `src\`) | What it is |
 |------|------------|
 | `HyperVManager.ps1` | entry point: elevation, single instance, theme |
 | `HyperVManager.Core.ps1` | the logic without a window: config, GPU-P, VM start/stop, Remote Desktop, SSH, terminals |
 | `HyperVManager.Platform.ps1` | thin wrappers around Windows-only .NET calls (so the rest can be tested) |
 | `HyperVManager.UiLogic.ps1` | the window's logic without Windows Forms: model, buttons, validation |
 | `ui\Ui.Base.ps1`, `ui\Ui.MainWindow.ps1` | controls, background jobs, the window, Settings and the edit dialogs |
-| `tools\` | install and uninstall scripts |
+| `assets\icon.ico` | the app icon (`tools\New-AppIcon.ps1` draws it) |
+| `tools\` | install, uninstall and icon scripts |
 | `tests\` | Pester tests |

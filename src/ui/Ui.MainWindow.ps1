@@ -472,7 +472,7 @@ function Invoke-MainRemoveSigningCert {
 function Get-MainInstallNote {
     $s = Get-HvmInstallStatus
     if ($s.ScriptsSafe -and $s.ConfigSafe) { return 'This copy and its settings file can only be changed by administrators.' }
-    'This copy or its settings file can be changed without administrator rights, and this app runs them as administrator. To protect them, install it with tools\Install-HyperVManager.ps1.'
+    'This copy or its settings file can be changed without administrator rights, and this app runs them as administrator. To protect them, install it with src\tools\Install-HyperVManager.ps1.'
 }
 
 # A preset button of a 'presets' setting: a preset saves its value, Custom only shows the text field (the saved value

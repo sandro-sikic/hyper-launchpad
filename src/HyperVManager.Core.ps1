@@ -1,7 +1,7 @@
 # Core logic of the Hyper-V manager (no UI): before a VM boots it runs the pre-launch script, sets up GPU
 # acceleration (GPU-P adapter + host driver copy) and Remote Desktop tweaks, then attaches with Remote Desktop.
 #
-# All settings live in ONE file, config.json next to these scripts:
+# All settings live in ONE file, config.json in the folder above the src folder these scripts are in:
 #   Settings     every tunable value of Get-HvmDefaultConfig (GPU filter, Remote Desktop options, timeouts, ...)
 #   Vms          per VM: PreLaunchScript, the Gpu pass-through switch and the SSH user/port/key (written by the Edit window)
 #   Connections  the custom Remote Desktop connections (written by the window)
@@ -16,7 +16,7 @@ $script:HvmConfigVersion = 1
 # What a host name or IP address may look like (letters, digits, dots, dashes, colons and brackets for IPv6)
 $script:HvmHostPattern = '^[A-Za-z0-9._:\[\]-]+$'
 
-# Where config.json lives: next to the scripts, or in ProgramData when the scripts are installed under Program Files
+# Where config.json lives: in the folder above the scripts (the repo root), or in ProgramData when the scripts are installed under Program Files
 function Get-HvmConfigPath([string]$Root = $PSScriptRoot) {
     $programFiles = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
     foreach ($base in $programFiles) {
@@ -24,7 +24,7 @@ function Get-HvmConfigPath([string]$Root = $PSScriptRoot) {
             return (Join-Path $env:ProgramData 'HyperVManager\config.json')
         }
     }
-    Join-Path $Root 'config.json'
+    Join-Path (Split-Path -Parent $Root) 'config.json'
 }
 
 function Get-HvmDefaultConfig {

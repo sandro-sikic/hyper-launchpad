@@ -8,7 +8,7 @@
 #   Edit:          rename; per Hyper-V VM a pre-launch script and a GPU pass-through switch; per connection its details.
 # System tray: the close button only hides the window. Click the tray icon (or start the app again) to bring it back;
 # right-click the icon and choose Quit to exit.
-# All settings, VMs, connections and the GPU driver cache are in config.json next to this script (created on first run).
+# All settings, VMs, connections and the GPU driver cache are in config.json in the folder above src (created on first run).
 param([string]$ConfigFile, [string]$Shot)
 
 . (Join-Path $PSScriptRoot 'ui\Ui.MainWindow.ps1')
