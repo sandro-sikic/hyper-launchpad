@@ -6,8 +6,23 @@
 #   Vms          per VM: PreLaunchScript, the Gpu pass-through switch and the SSH user/port/key (written by the Edit window)
 #   Connections  the custom Remote Desktop connections (written by the window)
 #   GpuCache     the host GPU driver file scan, refreshed automatically when the driver changes
+#   Version      the file format version (HvmConfigVersion); older files are read as they are and stamped on the next save
+#
+# An installed copy (under Program Files, see tools\Install-HyperVManager.ps1) keeps its config.json in
+# %ProgramData%\HyperVManager instead, a folder that only administrators can change.
 
-function Get-HvmConfigPath { Join-Path $PSScriptRoot 'config.json' }
+$script:HvmConfigVersion = 1
+
+# Where config.json lives: next to the scripts, or in ProgramData when the scripts are installed under Program Files
+function Get-HvmConfigPath([string]$Root = $PSScriptRoot) {
+    $programFiles = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+    foreach ($base in $programFiles) {
+        if ($Root -and ($Root.TrimEnd('\') + '\').StartsWith($base.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            return (Join-Path $env:ProgramData 'HyperVManager\config.json')
+        }
+    }
+    Join-Path $Root 'config.json'
+}
 
 function Get-HvmDefaultConfig {
     [ordered]@{
@@ -36,6 +51,7 @@ function Get-HvmDefaultConfig {
         Rdp60Fps              = $true
         RdpHighAudio          = $true
         PreLaunchTimeoutSeconds = 300      # a pre-launch script that runs longer than this is stopped and the start is cancelled
+        RequireSecurePreLaunch = $false    # only run a pre-launch script that non-administrators cannot change (the app runs as administrator)
         TrayHintShown         = $false     # the window sets this to true once it has shown "still running in the tray"; set it back to false to see that notice again
         # not stored in the Settings section:
         ConfigFile            = (Get-HvmConfigPath)
@@ -54,10 +70,11 @@ function Get-HvmTunableSettings {
 # Reads config.json. A missing file gives empty sections. An unreadable file also gives empty sections (with a
 # warning), or throws with -Strict so that nothing writes over a file that could not be understood.
 function Read-HvmConfigFile([string]$Path, [switch]$Strict) {
-    $data = [ordered]@{ Settings = [ordered]@{}; Vms = @(); Connections = @(); GpuCache = $null }
+    $data = [ordered]@{ Version = 0; Settings = [ordered]@{}; Vms = @(); Connections = @(); GpuCache = $null }
     if ($Path -and (Test-Path -LiteralPath $Path)) {
         try {
             $parsed = ConvertFrom-Json (Get-Content -LiteralPath $Path -Raw)
+            if ($parsed.Version) { $data.Version = [int]$parsed.Version }
             if ($parsed.Settings) { foreach ($prop in $parsed.Settings.PSObject.Properties) { $data.Settings[$prop.Name] = $prop.Value } }
             $data.Vms = @(@($parsed.Vms) | Where-Object { $_ })
             $data.Connections = @(@($parsed.Connections) | Where-Object { $_ })
@@ -80,6 +97,7 @@ function Update-HvmConfigFile([string]$Path, [scriptblock]$Change) {
         if (-not $held) { throw 'The settings file is locked by another process, try again.' }
         $data = Read-HvmConfigFile $Path -Strict
         & $Change $data
+        $data.Version = $script:HvmConfigVersion
         if (-not $data.Settings.Count) { $data.Settings = Get-HvmTunableSettings }     # a new file lists every setting so it can be edited
         $dir = Split-Path -Parent $Path
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
@@ -201,9 +219,14 @@ function Remove-HvmGpuAdapter([string]$VMName) {
 
 # Runs the VM's pre-launch script (.ps1, .bat or .cmd) before the VM boots. The script gets the VM name as its
 # first argument and runs elevated, like this app. If it fails or runs too long the start is cancelled.
-function Invoke-HvmPreLaunchScript([string]$VMName, [string]$Script, [int]$TimeoutSeconds = 300) {
+function Invoke-HvmPreLaunchScript([string]$VMName, [string]$Script, [int]$TimeoutSeconds = 300, [bool]$RequireProtected = $false) {
     if (-not $Script) { return }
     if (-not (Test-Path -LiteralPath $Script -PathType Leaf)) { throw "The pre-launch script was not found: $Script" }
+    if ($RequireProtected -and -not (Test-HvmPathProtected $Script)) {
+        throw ("The pre-launch script '$Script' can be changed without administrator rights, so it is not run while " +
+               "'Only run protected pre-launch scripts' is on. Move it (and its folder) to a place only administrators can write to, " +
+               'or turn that setting off.')
+    }
     $ext = [IO.Path]::GetExtension($Script).ToLowerInvariant()
     if ($ext -eq '.ps1') {
         $exe = 'powershell.exe'
@@ -239,7 +262,8 @@ function Get-HvmHostGpus([string]$GpuFilter) {
     $gpus = Get-CimInstance Win32_PnPSignedDriver -Filter "DeviceClass='DISPLAY'" | Where-Object {
         $_.DeviceName -notmatch 'Microsoft|Hyper-V|Remote|Basic Display'
     }
-    if ($GpuFilter) { $gpus = $gpus | Where-Object { $_.DeviceName -like "*$GpuFilter*" } }
+    # a plain, case-insensitive "contains": characters such as [ ] * ? in the text are not wildcards
+    if ($GpuFilter) { $gpus = $gpus | Where-Object { "$($_.DeviceName)".IndexOf($GpuFilter, [StringComparison]::OrdinalIgnoreCase) -ge 0 } }
     if (-not $gpus) { throw "No matching GPU found on the host (GPU filter '$GpuFilter')." }
     @($gpus)
 }
@@ -402,10 +426,27 @@ function Set-HvmGuestSettings([string]$Drive, $Config) {
     Write-HvmLog 'Remote Desktop settings applied.' 'Green'
 }
 
+# Leftovers of an interrupted start (the app was quit or killed while the disk was mounted): the virtual disk still
+# attached to this PC and the VM's registry hives still loaded. Both would make the next start fail.
+function Clear-HvmStaleState([string]$Vhd) {
+    foreach ($hive in 'GPUP_SYS', 'GPUP_SW') {
+        if (Invoke-HvmReg query "HKLM\$hive") {
+            Write-HvmLog "Unloading the registry hive $hive left over from an interrupted start..." 'Yellow'
+            [gc]::Collect()
+            if (-not (Invoke-HvmReg unload "HKLM\$hive")) { Write-HvmLog "Warning: could not unload $hive." 'Yellow' }
+        }
+    }
+    if ((Get-VHD -Path $Vhd -ErrorAction SilentlyContinue).Attached) {
+        Write-HvmLog "Unmounting $Vhd, left mounted by an interrupted start..." 'Yellow'
+        Dismount-VHD -Path $Vhd
+    }
+}
+
 # Mounts the VM disk, copies GPU drivers and applies guest settings, always unmounts
 function Install-HvmGuestDrivers([string]$VMName, $Config, $StoreDirs, $Files) {
     $vhd = (Get-VMHardDiskDrive -VMName $VMName | Where-Object Path | Select-Object -First 1).Path
     if (-not $vhd) { throw "VM '$VMName' has no virtual hard disk attached." }
+    Clear-HvmStaleState $vhd
     Write-HvmLog "Mounting $vhd"
     $disk = Mount-VHD -Path $vhd -Passthru | Get-Disk
     try {
@@ -441,8 +482,8 @@ function Initialize-HvmVmForGpu([string]$VMName, $Config) {
 
 # Signs an .rdp file with a self-signed certificate this PC trusts so Remote Desktop skips
 # its security prompt. Returns $true if the file is signed.
-function Sign-HvmRdpFile([string]$Path) {
-    $subject = 'CN=GPU-P Launcher (local RDP signing)'
+function Add-HvmRdpSignature([string]$Path) {
+    $subject = $script:HvmSigningSubject
     $cert = Get-ChildItem Cert:\LocalMachine\My |
         Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(7) } |
         Sort-Object NotAfter -Descending | Select-Object -First 1
@@ -454,7 +495,7 @@ function Sign-HvmRdpFile([string]$Path) {
     }
     foreach ($storeName in 'Root', 'TrustedPublisher') { Add-HvmCertToStore $storeName $cert }
 
-    $polKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+    $polKey = $script:HvmRdpPolicyKey
     if (-not (Test-Path $polKey)) { New-Item -Path $polKey -Force | Out-Null }
     $current = "$((Get-ItemProperty -Path $polKey -ErrorAction SilentlyContinue).TrustedCertThumbprints)"
     $list = @($current -split '[,;\s]+' | Where-Object { $_ })
@@ -473,20 +514,83 @@ function Sign-HvmRdpFile([string]$Path) {
     return $false
 }
 
-# Waits until one of the VM's IPv4 addresses answers on a TCP port and returns that address
+# The subject of the local certificate that signs the .rdp files, and the policy value that lists trusted signers
+$script:HvmSigningSubject = 'CN=GPU-P Launcher (local RDP signing)'
+$script:HvmRdpPolicyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+
+# Undoes the machine-wide trust that Add-HvmRdpSignature set up: removes the signing certificate from the Personal,
+# Root and Trusted Publisher stores and from the trusted-signers policy. Returns how many certificates were removed.
+# (The now unused key container of the certificate stays behind; without the certificate it grants nothing.)
+function Remove-HvmSigningCert {
+    $certs = @(Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq $script:HvmSigningSubject })
+    $thumbprints = @($certs | ForEach-Object { $_.Thumbprint })
+    foreach ($cert in $certs) {
+        foreach ($storeName in 'My', 'Root', 'TrustedPublisher') { Remove-HvmCertFromStore $storeName $cert.Thumbprint }
+    }
+    $current = "$((Get-ItemProperty -Path $script:HvmRdpPolicyKey -ErrorAction SilentlyContinue).TrustedCertThumbprints)"
+    $list = @($current -split '[,;\s]+' | Where-Object { $_ -and $_ -notin $thumbprints })
+    if ($thumbprints.Count -and $current) {
+        if ($list.Count) { Set-ItemProperty -Path $script:HvmRdpPolicyKey -Name TrustedCertThumbprints -Value ($list -join ',') }
+        else { Remove-ItemProperty -Path $script:HvmRdpPolicyKey -Name TrustedCertThumbprints -ErrorAction SilentlyContinue }
+    }
+    $certs.Count
+}
+
+# $true when only administrators (and the system) can change a file or folder: nobody else may write to it, delete
+# it or change its permissions, and it is owned by an administrator. A program running as a normal user could
+# otherwise change something this app then runs with administrator rights. The folder around a file is checked too.
+function Test-HvmPathProtected([string]$Path) {
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    # write data, append data, extended attributes, delete child, write attributes, delete, change permissions, take ownership
+    $writeRights = 2 -bor 4 -bor 16 -bor 64 -bor 256 -bor 65536 -bor 262144 -bor 524288
+    $targets = if (Test-Path -LiteralPath $Path -PathType Container) { @($Path) } else { @($Path, (Split-Path -Parent $Path)) }
+    foreach ($target in $targets) {
+        try { $acl = Get-HvmAcl $target } catch { return $false }
+        if ($acl.Owner -notin $trusted) { return $false }
+        foreach ($rule in $acl.Rules) {
+            if ($rule.Allow -and $rule.Sid -notin $trusted -and ($rule.Rights -band $writeRights)) { return $false }
+        }
+    }
+    $true
+}
+
+# Where this copy of the app runs from, and whether that is protected: for the Settings page
+function Get-HvmInstallStatus([string]$Root = $PSScriptRoot, [string]$ConfigFile = (Get-HvmConfigPath)) {
+    [pscustomobject]@{
+        Root          = $Root
+        ConfigFile    = $ConfigFile
+        ScriptsSafe   = (Test-HvmPathProtected $Root)
+        ConfigSafe    = (Test-HvmPathProtected $ConfigFile)
+    }
+}
+
+# Waits until one of the VM's IPv4 addresses answers on a TCP port and returns that address. Progress goes to the
+# log every ~10 seconds, and a timeout says whether the VM never reported an address or nothing answered on the port.
 function Wait-HvmPort([string]$VMName, [int]$Port, [int]$WaitSeconds, [string]$What) {
-    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    $started = Get-Date
+    $deadline = $started.AddSeconds($WaitSeconds)
+    $seenIp = $null; $lastNote = $started
     Write-HvmLog "Waiting for '$VMName' to boot and accept $What..."
     while ((Get-Date) -lt $deadline) {
         $ips = (Get-VMNetworkAdapter -VMName $VMName).IPAddresses |
             Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' -and $_ -notmatch '^169\.254\.' }
         foreach ($candidate in $ips) {
+            $seenIp = $candidate
             if (Test-HvmTcpPort $candidate $Port) { return $candidate }
+        }
+        if (((Get-Date) - $lastNote).TotalSeconds -ge 10) {
+            $lastNote = Get-Date
+            $elapsed = [int]((Get-Date) - $started).TotalSeconds
+            Write-HvmLog $(if ($seenIp) { "Still waiting for $What on $seenIp port $Port (${elapsed}s)..." } else { "Still waiting for '$VMName' to report an IP address (${elapsed}s)..." }) 'Yellow'
         }
         Start-Sleep -Seconds 2
     }
-    throw ("'$VMName' did not accept a $What connection within $WaitSeconds seconds. " +
-           'Check that the VM has a network adapter connected to a switch, or use console mode.')
+    $why = if ($seenIp) {
+        "The VM has the address $seenIp but nothing answered on port $Port. Check that the $What server is running in the VM and that its firewall allows it."
+    } else {
+        'The VM never reported an IP address. Check that it has a network adapter connected to a switch and that the guest integration services are running, or use console mode.'
+    }
+    throw "'$VMName' did not accept a $What connection within $WaitSeconds seconds. $why"
 }
 
 function Wait-HvmRdp([string]$VMName, [int]$WaitSeconds) { Wait-HvmPort $VMName 3389 $WaitSeconds 'Remote Desktop' }
@@ -504,6 +608,18 @@ function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$Ke
     $a += '--'                  # everything after this is the target, never an ssh option
     $a += if ($User) { "$User@$Address" } else { $Address }
     $a
+}
+
+# The problem with an SSH host, user, key path or port, as text, or $null when they are fine. The edit dialogs and
+# Connect-HvmSsh use the same rules, because the values end up in a shell or a terminal's own command parser: only
+# plain characters are accepted. An empty user, key or port is fine (optional); -SkipAddress is for the VM dialog,
+# which has no address of its own. $PortText is the port as typed.
+function Get-HvmSshInputProblem([string]$Address, [string]$User, [string]$KeyFile, [string]$PortText = '', [switch]$SkipAddress) {
+    if (-not $SkipAddress -and $Address -notmatch '^[A-Za-z0-9._:\[\]-]+$') { return "'$Address' is not a valid host name or IP address for SSH." }
+    if ($User -and $User -notmatch '^[A-Za-z0-9._\\-]+$') { return "The SSH user name '$User' can only contain letters, digits, dots, dashes, underscores and backslashes." }
+    if ($KeyFile -match '[%";\r\n]') { return 'The SSH key file path cannot contain %, " or ; characters.' }
+    if ($PortText -and ($PortText -notmatch '^\d{1,5}$' -or [int]$PortText -lt 1 -or [int]$PortText -gt 65535)) { return 'The SSH port must be a number from 1 to 65535.' }
+    $null
 }
 
 # ---------- terminals for the SSH button ----------
@@ -583,9 +699,8 @@ function Get-HvmTerminalLaunch($Terminal, [string]$Address, [string]$User, [int]
 function Connect-HvmSsh([string]$Address, [string]$User, [int]$Port, [string]$KeyFile, [bool]$ForwardAgent = $false, [string]$Terminal = 'auto') {
     $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
     if (-not $ssh) { throw 'ssh.exe was not found. Install the "OpenSSH Client" optional feature of Windows (Settings > System > Optional features).' }
-    if ($Address -notmatch '^[A-Za-z0-9._:\[\]-]+$') { throw "'$Address' is not a valid host name or IP address for SSH." }
-    if ($User -and $User -notmatch '^[A-Za-z0-9._\\-]+$') { throw "The SSH user name '$User' can only contain letters, digits, dots, dashes, underscores and backslashes." }
-    if ($KeyFile -match '[%";\r\n]') { throw 'The SSH key file path cannot contain %, " or ; characters.' }
+    $problem = Get-HvmSshInputProblem $Address $User $KeyFile
+    if ($problem) { throw $problem }
     Write-HvmLog "Opening SSH to $Address..."
     $launch = Get-HvmTerminalLaunch (Resolve-HvmTerminal $Terminal) $Address $User $Port $KeyFile $ForwardAgent
     Start-Process $launch.FilePath -ArgumentList $launch.ArgumentList
@@ -647,7 +762,7 @@ function Connect-HvmVm([string]$VMName, $Config) {
         Get-HvmRdpLines $ip $Config | Set-Content -LiteralPath $rdpFile -Encoding Unicode
         if ($Config.RdpSign) {
             try {
-                if (Sign-HvmRdpFile $rdpFile) {
+                if (Add-HvmRdpSignature $rdpFile) {
                     Write-HvmLog 'Remote Desktop file signed, no security prompt.' 'Gray'
                 } else {
                     Write-HvmLog 'Warning: could not sign the Remote Desktop file, Windows will show its security prompt.' 'Yellow'
@@ -661,13 +776,19 @@ function Connect-HvmVm([string]$VMName, $Config) {
     }
 }
 
-# "On": prepare GPU + boot if the VM is off, then attach. Already running = just attach.
+# A shallow copy of a config table, so a caller's config stays untouched when a run changes a value
+function Copy-HvmConfig($Config) {
+    $copy = [ordered]@{}
+    foreach ($k in $Config.Keys) { $copy[$k] = $Config[$k] }
+    $copy
+}
+
+# "On": prepare GPU + boot if the VM is off, then attach. Already running = just attach; a paused or saved VM is
+# resumed (its disk cannot be prepared while it holds memory state).
 function Start-HvmVm([string]$VMName, $Config, [string]$ConnectMode) {
     if (-not $Config) { $Config = Get-HvmConfig }
     if ($ConnectMode) {                                        # one-off override of ConnectMode (the SSH button)
-        $copy = [ordered]@{}
-        foreach ($k in $Config.Keys) { $copy[$k] = $Config[$k] }
-        $Config = $copy
+        $Config = Copy-HvmConfig $Config
         $Config.ConnectMode = $ConnectMode
     }
     $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
@@ -676,17 +797,23 @@ function Start-HvmVm([string]$VMName, $Config, [string]$ConnectMode) {
     if ($vm.State -eq 'Running') {
         Write-HvmLog "VM '$VMName' is already running, attaching." 'Yellow'
     }
+    elseif ($vm.State -eq 'Paused') {
+        Write-HvmLog "Resuming the paused VM '$VMName'..."
+        Resume-VM -Name $VMName
+    }
+    elseif ($vm.State -eq 'Saved') {
+        Write-HvmLog "Resuming the saved VM '$VMName'..."
+        Start-VM -Name $VMName
+    }
     elseif ($vm.State -ne 'Off') {
-        throw "VM '$VMName' is in state '$($vm.State)'. Shut it down (or delete its saved state) and try again."
+        throw "VM '$VMName' is in state '$($vm.State)'. Wait until it is running or off and try again."
     }
     else {
         # per-VM settings (Vms section of config.json, written by the Edit window): GPU switch and pre-launch script
         $settings = Get-HvmVmSettings $VMName $Config.ConfigFile
-        $copy = [ordered]@{}                                   # work on a copy: the caller's config stays untouched
-        foreach ($k in $Config.Keys) { $copy[$k] = $Config[$k] }
-        $Config = $copy
+        $Config = Copy-HvmConfig $Config                       # work on a copy: the caller's config stays untouched
         $Config.EnableGpu = [bool]($Config.EnableGpu -and $settings.Gpu)
-        Invoke-HvmPreLaunchScript $VMName $settings.PreLaunchScript $Config.PreLaunchTimeoutSeconds
+        Invoke-HvmPreLaunchScript $VMName $settings.PreLaunchScript $Config.PreLaunchTimeoutSeconds $Config.RequireSecurePreLaunch
         Initialize-HvmVmForGpu $VMName $Config
         Write-HvmLog "Starting VM '$VMName'..."
         Start-VM -Name $VMName

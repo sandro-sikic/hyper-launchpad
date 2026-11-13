@@ -3,7 +3,8 @@
     foreach ($n in 'Get-VM', 'Get-VMNetworkAdapter', 'Get-VMSwitch', 'Get-VMGpuPartitionAdapter',
                    'Add-VMGpuPartitionAdapter', 'Set-VMGpuPartitionAdapter', 'Set-VM', 'Get-CimInstance',
                    'Get-VMHardDiskDrive', 'Mount-VHD', 'Dismount-VHD', 'Start-VM', 'Stop-VM',
-                   'New-SelfSignedCertificate', 'robocopy', 'reg.exe', 'rdpsign.exe', 'Remove-VMGpuPartitionAdapter') {
+                   'New-SelfSignedCertificate', 'robocopy', 'reg.exe', 'rdpsign.exe', 'Remove-VMGpuPartitionAdapter',
+                   'Resume-VM', 'Get-VHD') {
         Set-Item -Path "function:global:$n" -Value ([scriptblock]::Create('')) -Force
     }
     Set-Item -Path 'function:global:Get-Partition' -Force -Value ([scriptblock]::Create('param($DiskNumber, $PartitionNumber)'))
@@ -41,6 +42,7 @@ Describe 'Get-HvmDefaultConfig' {
         $c.SshKeyFile | Should -Be ''
         $c.SshForwardAgent | Should -BeFalse
         $c.SshTerminal | Should -Be 'auto'
+        $c.RequireSecurePreLaunch | Should -BeFalse
     }
     It 'points at config.json next to the scripts' {
         (Get-HvmDefaultConfig).ConfigFile | Should -Be (Get-HvmConfigPath)
@@ -485,8 +487,14 @@ Describe 'Get-HvmHostGpus' {
         }
     }
     It 'filters by name' { @(Get-HvmHostGpus 'NVIDIA').DeviceName | Should -Be 'NVIDIA RTX' }
+    It 'ignores case in the filter' { @(Get-HvmHostGpus 'nvidia rtx').DeviceName | Should -Be 'NVIDIA RTX' }
     It 'returns all physical GPUs without a filter' { @(Get-HvmHostGpus '').Count | Should -Be 2 }
     It 'throws when nothing matches' { { Get-HvmHostGpus 'AMD' } | Should -Throw '*No matching GPU*' }
+    It 'does not treat wildcard characters in the filter as wildcards' {
+        { Get-HvmHostGpus 'N*A' } | Should -Throw '*No matching GPU*'
+        { Get-HvmHostGpus 'Intel [UHD]' } | Should -Throw '*No matching GPU*'
+        { Get-HvmHostGpus 'RTX?' } | Should -Throw '*No matching GPU*'
+    }
 }
 
 Describe 'Get-HvmDriverStoreDirs' {
@@ -698,6 +706,11 @@ Describe 'Install-HvmGuestDrivers' {
         Mock Copy-HvmDrivers {}
         Mock Set-HvmGuestSettings {}
         Mock Dismount-VHD {}
+        Mock Clear-HvmStaleState {}
+    }
+    It 'cleans up after an interrupted start before it mounts the disk' {
+        Install-HvmGuestDrivers 'vm' (New-Cfg) @() @()
+        Should -Invoke Clear-HvmStaleState -Times 1 -ParameterFilter { $Vhd -eq 'd.vhdx' }
     }
     It 'throws without a disk' {
         Mock Get-VMHardDiskDrive { }
@@ -764,7 +777,7 @@ Describe 'Initialize-HvmVmForGpu' {
     }
 }
 
-Describe 'Sign-HvmRdpFile' {
+Describe 'Add-HvmRdpSignature' {
     BeforeEach {
         $script:rdp = Join-Path $TestDrive 'a.rdp'
         Set-Content $script:rdp 'full address:s:1.2.3.4'
@@ -784,7 +797,7 @@ Describe 'Sign-HvmRdpFile' {
         Mock rdpsign.exe { $script:calls++; if ($script:calls -ge $script:signOn) { Add-Content $script:rdp 'signature:s:abc' } }
     }
     It 'signs with an existing, already trusted certificate (second hash variant)' {
-        Sign-HvmRdpFile $script:rdp | Should -BeTrue
+        Add-HvmRdpSignature $script:rdp | Should -BeTrue
         Should -Invoke New-SelfSignedCertificate -Times 0
         Should -Invoke Add-HvmCertToStore -Times 2
         Should -Invoke New-ItemProperty -Times 0
@@ -794,19 +807,19 @@ Describe 'Sign-HvmRdpFile' {
         Mock Get-ChildItem { }
         Mock Test-Path { $false }
         Mock Get-ItemProperty { $null }
-        Sign-HvmRdpFile $script:rdp | Should -BeTrue
+        Add-HvmRdpSignature $script:rdp | Should -BeTrue
         Should -Invoke New-SelfSignedCertificate -Times 1
         Should -Invoke New-Item -Times 1
         Should -Invoke New-ItemProperty -Times 1
     }
     It 'appends to an existing thumbprint list' {
         Mock Get-ItemProperty { [pscustomobject]@{ TrustedCertThumbprints = 'OTHER' } }
-        Sign-HvmRdpFile $script:rdp | Should -BeTrue
+        Add-HvmRdpSignature $script:rdp | Should -BeTrue
         Should -Invoke New-ItemProperty -Times 1 -ParameterFilter { $Value -eq 'OTHER,TP' }
     }
     It 'returns false when no variant signs' {
         $script:signOn = 99
-        Sign-HvmRdpFile $script:rdp | Should -BeFalse
+        Add-HvmRdpSignature $script:rdp | Should -BeFalse
         $script:calls | Should -Be 3
     }
 }
@@ -1071,7 +1084,7 @@ Describe 'Connect-HvmVm' {
         $env:TEMP = $TestDrive
         Mock Start-Process {}
         Mock Wait-HvmRdp { '10.0.0.5' }
-        Mock Sign-HvmRdpFile { $true }
+        Mock Add-HvmRdpSignature { $true }
     }
     It 'opens the console' {
         Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'console' })
@@ -1087,9 +1100,9 @@ Describe 'Connect-HvmVm' {
         Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -eq 'mstsc.exe' }
     }
     It 'still connects when signing fails or is off' {
-        Mock Sign-HvmRdpFile { $false }
+        Mock Add-HvmRdpSignature { $false }
         Connect-HvmVm 'vm' (New-Cfg)
-        Mock Sign-HvmRdpFile { throw 'no cert' }
+        Mock Add-HvmRdpSignature { throw 'no cert' }
         Connect-HvmVm 'vm' (New-Cfg)
         Connect-HvmVm 'vm' (New-Cfg @{ RdpSign = $false })
         Should -Invoke Start-Process -Times 3
@@ -1154,9 +1167,32 @@ Describe 'Start-HvmVm' {
         Should -Invoke Start-VM -Times 0
         Should -Invoke Connect-HvmVm -Times 1
     }
-    It 'refuses other states' {
+    It 'refuses states that are changing' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Starting' } }
+        { Start-HvmVm 'vm' (New-Cfg) } | Should -Throw "*state 'Starting'*"
+        Should -Invoke Start-VM -Times 0
+    }
+    It 'resumes a saved VM without preparing its disk, then attaches' {
         Mock Get-VM { [pscustomobject]@{ State = 'Saved' } }
-        { Start-HvmVm 'vm' (New-Cfg) } | Should -Throw "*state 'Saved'*"
+        Start-HvmVm 'vm' (New-Cfg)
+        Should -Invoke Start-VM -Times 1
+        Should -Invoke Initialize-HvmVmForGpu -Times 0
+        Should -Invoke Invoke-HvmPreLaunchScript -Times 0
+        Should -Invoke Connect-HvmVm -Times 1
+    }
+    It 'resumes a paused VM, then attaches' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Paused' } }
+        Mock Resume-VM {}
+        Start-HvmVm 'vm' (New-Cfg)
+        Should -Invoke Resume-VM -Times 1
+        Should -Invoke Start-VM -Times 0
+        Should -Invoke Connect-HvmVm -Times 1
+    }
+    It 'passes the protected-script setting to the pre-launch script' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
+        Mock Get-HvmVmSettings { [pscustomobject]@{ PreLaunchScript = 'x.ps1'; Gpu = $true } }
+        Start-HvmVm 'vm' (New-Cfg @{ RequireSecurePreLaunch = $true })
+        Should -Invoke Invoke-HvmPreLaunchScript -Times 1 -ParameterFilter { $RequireProtected -eq $true }
     }
     It 'prepares, boots and attaches an off VM (config loaded from config.json)' {
         Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
@@ -1245,5 +1281,301 @@ Describe 'Stop-HvmVm' {
         Mock Get-VM { [pscustomobject]@{ State = 'Running' } }
         Stop-HvmVm 'vm'
         Should -Invoke Stop-VM -Times 1
+    }
+}
+
+Describe 'Get-HvmConfigPath' {
+    It 'is config.json next to the scripts when they are not under Program Files' {
+        Get-HvmConfigPath 'D:\tools\hvm' | Should -Be 'D:\tools\hvm\config.json'
+    }
+    It 'is in ProgramData for an installed copy, also from a subfolder' {
+        $root = Join-Path $env:ProgramFiles 'HyperVManager'
+        $expected = Join-Path $env:ProgramData 'HyperVManager\config.json'
+        Get-HvmConfigPath $root | Should -Be $expected
+        Get-HvmConfigPath (Join-Path $root 'ui') | Should -Be $expected
+    }
+    It 'does not mistake a sibling folder that starts with the same letters' {
+        Get-HvmConfigPath ($env:ProgramFiles + ' Tools\app') | Should -Be (($env:ProgramFiles + ' Tools\app') + '\config.json')
+    }
+    It 'also treats the 32-bit Program Files as installed' {
+        $x86 = ${env:ProgramFiles(x86)}
+        if ($x86) { Get-HvmConfigPath (Join-Path $x86 'HyperVManager') | Should -Be (Join-Path $env:ProgramData 'HyperVManager\config.json') }
+    }
+}
+
+Describe 'config file version' {
+    BeforeEach { $script:f = Join-Path $TestDrive 'versioned.json'; Remove-Item $script:f -ErrorAction SilentlyContinue }
+    It 'reads a missing file, and a file without a version, as version 0' {
+        (Read-HvmConfigFile $script:f).Version | Should -Be 0
+        Set-Content $script:f '{"Settings":{}}'
+        (Read-HvmConfigFile $script:f).Version | Should -Be 0
+    }
+    It 'stamps the current version when the file is saved, and reads it back' {
+        Update-HvmConfigFile $script:f { param($data) }
+        (Read-HvmConfigFile $script:f).Version | Should -Be 1
+    }
+    It 'keeps a version from the file when it reads it' {
+        Set-Content $script:f '{"Version":1,"Settings":{}}'
+        (Read-HvmConfigFile $script:f).Version | Should -Be 1
+    }
+}
+
+Describe 'Get-HvmSshInputProblem' {
+    It 'accepts plain values, also with an IPv6 address, a domain user and a key path with spaces' {
+        Get-HvmSshInputProblem 'host.example.com' 'bob' 'C:\my keys\id' '2222' | Should -BeNullOrEmpty
+        Get-HvmSshInputProblem '[::1]' 'CORP\bob' '' '' | Should -BeNullOrEmpty
+    }
+    It 'treats an empty user, key and port as fine' {
+        Get-HvmSshInputProblem '10.0.0.5' '' '' '' | Should -BeNullOrEmpty
+    }
+    It 'refuses an address with shell characters or none at all' {
+        Get-HvmSshInputProblem '10.0.0.5&calc' '' '' | Should -BeLike '*not a valid host name*'
+        Get-HvmSshInputProblem '' '' '' | Should -BeLike '*not a valid host name*'
+    }
+    It 'skips the address for the VM dialog' {
+        Get-HvmSshInputProblem '' 'bob' '' '22' -SkipAddress | Should -BeNullOrEmpty
+    }
+    It 'refuses a user with shell characters or spaces' {
+        Get-HvmSshInputProblem 'h' 'bob&calc' '' | Should -BeLike '*SSH user name*'
+        Get-HvmSshInputProblem 'h' 'bob smith' '' | Should -BeLike '*SSH user name*'
+    }
+    It 'refuses a key path with %, a quote, a semicolon or a line break' {
+        foreach ($bad in 'C:\%TEMP%\id', 'C:\a"b', 'C:\a;b', ('C:\a' + [char]10 + 'b')) { Get-HvmSshInputProblem 'h' '' $bad | Should -BeLike '*key file path*' }
+    }
+    It 'refuses a port that is not a number from 1 to 65535' {
+        foreach ($bad in '0', '65536', 'abc', '22.5', '-1', '123456') { Get-HvmSshInputProblem 'h' '' '' $bad | Should -BeLike '*SSH port*' }
+        Get-HvmSshInputProblem 'h' '' '' '65535' | Should -BeNullOrEmpty
+        Get-HvmSshInputProblem 'h' '' '' '1' | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Copy-HvmConfig' {
+    It 'copies the values so changing the copy leaves the original alone' {
+        $c = New-Cfg @{ ConnectMode = 'rdp' }
+        $copy = Copy-HvmConfig $c
+        $copy.ConnectMode = 'ssh'
+        $copy.Keys.Count | Should -Be $c.Keys.Count
+        $c.ConnectMode | Should -Be 'rdp'
+        $copy.GpuFilter | Should -Be $c.GpuFilter
+    }
+}
+
+Describe 'Wait-HvmPort progress and failure details' {
+    BeforeEach {
+        $script:now = [datetime]'2026-01-01T00:00:00'
+        Mock Get-Date { $script:now = $script:now.AddSeconds(4); $script:now }
+        Mock Start-Sleep {}
+        Mock Write-HvmLog {}
+    }
+    It 'says the VM never reported an address when none shows up, and reports progress meanwhile' {
+        Mock Get-VMNetworkAdapter { [pscustomobject]@{ IPAddresses = @() } }
+        { Wait-HvmPort 'vm' 22 60 'SSH' } | Should -Throw '*never reported an IP address*'
+        Should -Invoke Write-HvmLog -ParameterFilter { $Message -like "*Still waiting for 'vm' to report an IP address*" }
+    }
+    It 'names the address and port when nothing answers' {
+        Mock Get-VMNetworkAdapter { [pscustomobject]@{ IPAddresses = @('10.0.0.8') } }
+        Mock Test-HvmTcpPort { $false }
+        { Wait-HvmPort 'vm' 22 60 'SSH' } | Should -Throw '*10.0.0.8 but nothing answered on port 22*'
+        Should -Invoke Write-HvmLog -ParameterFilter { $Message -like '*Still waiting for SSH on 10.0.0.8 port 22*' }
+    }
+}
+
+Describe 'Clear-HvmStaleState' {
+    BeforeEach {
+        $script:reg = @()
+        $script:regAnswer = { param($verb) $false }
+        Mock Write-HvmLog {}
+        Mock Dismount-VHD {}
+        Mock Get-VHD { [pscustomobject]@{ Attached = $false } }
+        Mock Invoke-HvmReg { $script:reg += ($args -join ' '); & $script:regAnswer $args[0] }
+    }
+    It 'does nothing when nothing was left behind' {
+        Clear-HvmStaleState 'd.vhdx'
+        $script:reg | Should -Be @('query HKLM\GPUP_SYS', 'query HKLM\GPUP_SW')
+        Should -Invoke Dismount-VHD -Times 0
+    }
+    It 'unloads registry hives left loaded' {
+        $script:regAnswer = { param($verb) $true }
+        Clear-HvmStaleState 'd.vhdx'
+        $script:reg | Should -Contain 'unload HKLM\GPUP_SYS'
+        $script:reg | Should -Contain 'unload HKLM\GPUP_SW'
+        Should -Invoke Write-HvmLog -Times 2 -ParameterFilter { $Message -like '*left over from an interrupted start*' }
+    }
+    It 'warns when a hive cannot be unloaded' {
+        $script:regAnswer = { param($verb) $verb -eq 'query' }
+        Clear-HvmStaleState 'd.vhdx'
+        Should -Invoke Write-HvmLog -Times 2 -ParameterFilter { $Message -like '*could not unload*' }
+    }
+    It 'unmounts a disk that is still attached' {
+        Mock Get-VHD { [pscustomobject]@{ Attached = $true } }
+        Clear-HvmStaleState 'd.vhdx'
+        Should -Invoke Dismount-VHD -Times 1
+    }
+}
+
+Describe 'Test-HvmPathProtected' {
+    BeforeAll {
+        $script:file = Join-Path $TestDrive 'pre.ps1'; Set-Content $script:file 'exit 0'
+        $script:admin = 'S-1-5-32-544'; $script:system = 'S-1-5-18'; $script:user = 'S-1-5-21-1-2-3-1001'; $script:users = 'S-1-5-32-545'
+        function New-Rule($sid, $rights, $allow = $true) { [pscustomobject]@{ Sid = $sid; Rights = $rights; Allow = $allow } }
+        $script:readOnly = 1179817        # ReadAndExecute | Synchronize
+        $script:modify = 1245631          # Modify
+        $script:full = 2032127            # FullControl
+    }
+    BeforeEach {
+        $script:acls = @{}
+        Mock Get-HvmAcl { if ($script:acls.ContainsKey($Path)) { $script:acls[$Path] } else { $script:acls['*'] } }
+        $script:acls['*'] = [pscustomobject]@{ Owner = $script:admin; Rules = @((New-Rule $script:system $script:full), (New-Rule $script:admin $script:full), (New-Rule $script:users $script:readOnly)) }
+    }
+    It 'is true when only administrators and the system can write' {
+        Test-HvmPathProtected $script:file | Should -BeTrue
+    }
+    It 'checks the file and the folder around it' {
+        Test-HvmPathProtected $script:file | Out-Null
+        Should -Invoke Get-HvmAcl -Times 2
+        Should -Invoke Get-HvmAcl -Times 1 -ParameterFilter { $Path -eq $script:file }
+        Should -Invoke Get-HvmAcl -Times 1 -ParameterFilter { $Path -eq $TestDrive }
+    }
+    It 'checks only the folder itself for a folder' {
+        Test-HvmPathProtected $TestDrive | Out-Null
+        Should -Invoke Get-HvmAcl -Times 1
+    }
+    It 'is false when the file can be modified by a normal user' {
+        $script:acls[$script:file] = [pscustomobject]@{ Owner = $script:admin; Rules = @((New-Rule $script:users $script:modify)) }
+        Test-HvmPathProtected $script:file | Should -BeFalse
+    }
+    It 'is false when the folder can be written to, even if the file cannot' {
+        $script:acls[$TestDrive] = [pscustomobject]@{ Owner = $script:admin; Rules = @((New-Rule $script:users $script:modify)) }
+        Test-HvmPathProtected $script:file | Should -BeFalse
+    }
+    It 'is false when a normal user owns it, since the owner can change its permissions' {
+        $script:acls[$script:file] = [pscustomobject]@{ Owner = $script:user; Rules = @() }
+        Test-HvmPathProtected $script:file | Should -BeFalse
+    }
+    It 'ignores deny rules and read-only access for other users' {
+        $script:acls[$script:file] = [pscustomobject]@{ Owner = $script:admin; Rules = @((New-Rule $script:users $script:modify $false), (New-Rule $script:user $script:readOnly)) }
+        Test-HvmPathProtected $script:file | Should -BeTrue
+    }
+    It 'is false when the permissions cannot be read' {
+        Mock Get-HvmAcl { throw 'access denied' }
+        Test-HvmPathProtected $script:file | Should -BeFalse
+    }
+}
+
+Describe 'Get-HvmInstallStatus' {
+    It 'reports whether the scripts and the config are protected' {
+        Mock Test-HvmPathProtected { $Path -eq 'C:\app' }
+        $s = Get-HvmInstallStatus 'C:\app' 'C:\data\config.json'
+        $s.Root | Should -Be 'C:\app'
+        $s.ConfigFile | Should -Be 'C:\data\config.json'
+        $s.ScriptsSafe | Should -BeTrue
+        $s.ConfigSafe | Should -BeFalse
+    }
+}
+
+Describe 'Invoke-HvmPreLaunchScript with protection required' {
+    BeforeEach {
+        Mock Start-Process { New-FakeProc }
+        $script:ps1 = Join-Path $TestDrive 'guarded.ps1'; Set-Content $script:ps1 'exit 0'
+    }
+    It 'refuses a script that non-administrators can change' {
+        Mock Test-HvmPathProtected { $false }
+        { Invoke-HvmPreLaunchScript 'vm' $script:ps1 300 $true } | Should -Throw '*can be changed without administrator rights*'
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'runs a protected script' {
+        Mock Test-HvmPathProtected { $true }
+        Invoke-HvmPreLaunchScript 'vm' $script:ps1 300 $true
+        Should -Invoke Start-Process -Times 1
+    }
+    It 'does not check anything when protection is not required' {
+        Mock Test-HvmPathProtected { $false }
+        Invoke-HvmPreLaunchScript 'vm' $script:ps1 300 $false
+        Should -Invoke Test-HvmPathProtected -Times 0
+        Should -Invoke Start-Process -Times 1
+    }
+}
+
+Describe 'Remove-HvmSigningCert' {
+    BeforeEach {
+        Mock Remove-HvmCertFromStore {}
+        Mock Set-ItemProperty {}
+        Mock Remove-ItemProperty {}
+        Mock Get-ChildItem {
+            [pscustomobject]@{ Subject = 'CN=GPU-P Launcher (local RDP signing)'; Thumbprint = 'AAA' }
+            [pscustomobject]@{ Subject = 'CN=Something else'; Thumbprint = 'ZZZ' }
+        }
+    }
+    It 'removes the certificate from every store and keeps other trusted signers' {
+        Mock Get-ItemProperty { [pscustomobject]@{ TrustedCertThumbprints = 'BBB,AAA' } }
+        Remove-HvmSigningCert | Should -Be 1
+        foreach ($store in 'My', 'Root', 'TrustedPublisher') {
+            Should -Invoke Remove-HvmCertFromStore -Times 1 -ParameterFilter { $StoreName -eq $store -and $Thumbprint -eq 'AAA' }
+        }
+        Should -Invoke Remove-HvmCertFromStore -Times 0 -ParameterFilter { $Thumbprint -eq 'ZZZ' }
+        Should -Invoke Set-ItemProperty -Times 1 -ParameterFilter { $Value -eq 'BBB' }
+        Should -Invoke Remove-ItemProperty -Times 0
+    }
+    It 'removes the policy value when ours was the only signer' {
+        Mock Get-ItemProperty { [pscustomobject]@{ TrustedCertThumbprints = 'AAA' } }
+        Remove-HvmSigningCert | Should -Be 1
+        Should -Invoke Remove-ItemProperty -Times 1 -ParameterFilter { $Name -eq 'TrustedCertThumbprints' }
+        Should -Invoke Set-ItemProperty -Times 0
+    }
+    It 'leaves the policy alone when there is no certificate to remove' {
+        Mock Get-ChildItem { [pscustomobject]@{ Subject = 'CN=Something else'; Thumbprint = 'ZZZ' } }
+        Mock Get-ItemProperty { [pscustomobject]@{ TrustedCertThumbprints = 'BBB' } }
+        Remove-HvmSigningCert | Should -Be 0
+        Should -Invoke Remove-HvmCertFromStore -Times 0
+        Should -Invoke Set-ItemProperty -Times 0
+        Should -Invoke Remove-ItemProperty -Times 0
+    }
+    It 'copes with a missing policy value' {
+        Mock Get-ItemProperty { $null }
+        Remove-HvmSigningCert | Should -Be 1
+        Should -Invoke Set-ItemProperty -Times 0
+        Should -Invoke Remove-ItemProperty -Times 0
+    }
+}
+
+Describe 'Get-HvmAcl' {
+    It 'turns the access list into plain owner and rule data' {
+        $acl = [pscustomobject]@{}
+        $acl | Add-Member ScriptMethod GetOwner { param($type) [pscustomobject]@{ Value = 'S-1-5-32-544' } }
+        $acl | Add-Member ScriptMethod GetAccessRules {
+            param($explicit, $inherited, $type)
+            [pscustomobject]@{ IdentityReference = [pscustomobject]@{ Value = 'S-1-5-18' }; FileSystemRights = 2032127; AccessControlType = 'Allow' }
+            [pscustomobject]@{ IdentityReference = [pscustomobject]@{ Value = 'S-1-5-32-545' }; FileSystemRights = 2; AccessControlType = 'Deny' }
+        }
+        Mock Get-Acl { $acl }
+        $r = Get-HvmAcl 'C:\x'
+        $r.Owner | Should -Be 'S-1-5-32-544'
+        @($r.Rules).Count | Should -Be 2
+        $r.Rules[0].Sid | Should -Be 'S-1-5-18'
+        $r.Rules[0].Rights | Should -Be 2032127
+        $r.Rules[0].Allow | Should -BeTrue
+        $r.Rules[1].Allow | Should -BeFalse
+    }
+}
+
+Describe 'Remove-HvmCertFromStore' {
+    BeforeEach {
+        $script:removed = @(); $script:closed = 0
+        $script:fakeStore = [pscustomobject]@{}
+        $script:fakeStore | Add-Member ScriptProperty Certificates { @([pscustomobject]@{ Thumbprint = 'AAA' }, [pscustomobject]@{ Thumbprint = 'BBB' }) }
+        $script:fakeStore | Add-Member ScriptMethod Open { param($m) }
+        $script:fakeStore | Add-Member ScriptMethod Remove { param($c) $script:removed += $c.Thumbprint }
+        $script:fakeStore | Add-Member ScriptMethod Close { $script:closed++ }
+        Mock New-Object { $script:fakeStore }
+    }
+    It 'removes only the certificate with that thumbprint and closes the store' {
+        Remove-HvmCertFromStore 'Root' 'AAA'
+        $script:removed | Should -Be @('AAA')
+        $script:closed | Should -Be 1
+    }
+    It 'does nothing when the certificate is not there' {
+        Remove-HvmCertFromStore 'Root' 'NOPE'
+        $script:removed.Count | Should -Be 0
+        $script:closed | Should -Be 1
     }
 }

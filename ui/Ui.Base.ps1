@@ -519,7 +519,7 @@ function Connect-UiCustom($Item) {
         Set-Content -LiteralPath $file -Encoding Unicode
     # a signed file from a trusted local certificate skips the "publisher can't be identified" security warning;
     # if signing is off or fails the connection still opens, Windows just shows its prompt
-    if ($cfg.RdpSign) { try { [void](Sign-HvmRdpFile $file) } catch { } }
+    if ($cfg.RdpSign) { try { [void](Add-HvmRdpSignature $file) } catch { } }
     Start-Process mstsc.exe -ArgumentList "`"$file`""
 }
 
