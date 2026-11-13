@@ -419,6 +419,7 @@ function Get-UiModel {
             Smartcards = if ($null -ne $_.Smartcards) { [bool]$_.Smartcards } else { [bool]$global.RdpSmartcards }
             Webauthn   = if ($null -ne $_.Webauthn)   { [bool]$_.Webauthn }   else { [bool]$global.RdpWebauthn }
             Drives     = if ($null -ne $_.Drives)     { "$($_.Drives)" }      else { "$($global.RdpDrives)" }
+            ForwardAgent = if ($null -ne $_.ForwardAgent) { [bool]$_.ForwardAgent } else { [bool]$global.SshForwardAgent }
         }
     })
     [pscustomobject]@{ HyperV = $hv; Custom = $cu; Error = $err }
@@ -501,7 +502,7 @@ function Show-UiError([string]$Message) {
 
 function Connect-UiCustomSsh($Item) {
     if ("$($Item.User)" -match '[\s"@]') { throw "The user name '$($Item.User)' cannot be used for SSH (no spaces, quotes or @). Edit the connection." }
-    Connect-HvmSsh $Item.Address $Item.User $Item.Port $Item.KeyFile
+    Connect-HvmSsh $Item.Address $Item.User $Item.Port $Item.KeyFile ([bool]$Item.ForwardAgent)
 }
 
 function Connect-UiCustom($Item) {
@@ -526,8 +527,8 @@ function Connect-UiCustom($Item) {
 function Get-UiVmSetting([string]$Name) { Get-HvmVmSettings $Name $script:UiConfig }
 
 # Saves the settings under the (possibly new) name and drops the entry of the old name
-function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [bool]$Gpu, [string]$SshUser = '', [int]$SshPort = 0, [string]$SshKeyFile = '') {
-    $entry = [pscustomobject]@{ Name = $NewName; PreLaunchScript = $Script; Gpu = $Gpu; SshUser = $SshUser; SshPort = $SshPort; SshKeyFile = $SshKeyFile }
+function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [bool]$Gpu, [string]$SshUser = '', [int]$SshPort = 0, [string]$SshKeyFile = '', [bool]$SshForwardAgent = $false) {
+    $entry = [pscustomobject]@{ Name = $NewName; PreLaunchScript = $Script; Gpu = $Gpu; SshUser = $SshUser; SshPort = $SshPort; SshKeyFile = $SshKeyFile; SshForwardAgent = $SshForwardAgent }
     Update-HvmConfigFile $script:UiConfig {
         param($data)
         $data.Vms = @(@($data.Vms | Where-Object { $_.Name -ne $OldName -and $_.Name -ne $NewName }) + $entry)

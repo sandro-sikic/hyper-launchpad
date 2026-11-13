@@ -250,7 +250,8 @@ $script:MSettingGroups = @(
     @{ Title = 'SSH'; Items = @(
         @{ Key = 'SshUser'; Type = 'text'; Label = 'User name'; Desc = 'Default SSH user. Leave empty to let ssh use your Windows user name. A VM can have its own (Edit).' },
         @{ Key = 'SshPort'; Type = 'number'; Min = 1; Max = 65535; Label = 'Port'; Desc = 'Default SSH port, normally 22.' },
-        @{ Key = 'SshKeyFile'; Type = 'text'; Label = 'Private key file'; Desc = 'Optional key passed to ssh -i. Leave empty to use your default keys or ssh-agent.' }
+        @{ Key = 'SshKeyFile'; Type = 'text'; Label = 'Private key file'; Desc = 'Optional key passed to ssh -i. Leave empty to use your default keys or ssh-agent.' },
+        @{ Key = 'SshForwardAgent'; Type = 'toggle'; Label = 'Forward my ssh-agent (-A)'; Desc = 'Lets the remote host use your ssh-agent, and so your keys, to log in onward. The key itself is never copied. Only for hosts you trust. A VM or connection can override it (Edit).' }
     ) },
     @{ Title = 'Remote Desktop'; Items = @(
         @{ Key = 'RdpUser'; Type = 'text'; Label = 'User name'; Desc = 'Pre-filled user name. Leave empty to be asked each time.' },
@@ -479,7 +480,7 @@ function New-MainToggle([string]$Text, [int]$X, [int]$Y, [int]$W, [bool]$Checked
 }
 # The SSH inputs of the edit dialog: a port field (next to a user field when -WithUser) and the key file with a
 # Browse button. Returns the boxes plus every control added (so the caller can show / hide them) and the height used.
-function Add-MainSshFields($Dialog, [int]$X, [int]$Y, [int]$W, [bool]$WithUser, [string]$User, [int]$Port, [string]$KeyFile) {
+function Add-MainSshFields($Dialog, [int]$X, [int]$Y, [int]$W, [bool]$WithUser, [string]$User, [int]$Port, [string]$KeyFile, [bool]$ForwardAgent = $false) {
     $T = $script:MT
     $controls = @()
     $outline = if ($T.Outline) { $T.Border } else { $null }
@@ -512,8 +513,12 @@ function Add-MainSshFields($Dialog, [int]$X, [int]$Y, [int]$W, [bool]$WithUser, 
         if ($ofd.ShowDialog() -eq 'OK') { $boxKey.Text = $ofd.FileName }
     }.GetNewClosure())
     $controls += $browse
+    $tForward = New-MainToggle 'Forward my ssh-agent (-A)' $X ($Y + 70) $W $ForwardAgent
+    $tip = 'Lets the remote host use your ssh-agent, and so your keys, to log in onward (git, other servers) while you are connected. The key itself is never copied. Only turn it on for hosts you trust.'
+    $script:MTip.SetToolTip($tForward, $tip)
+    $controls += $tForward
     foreach ($c in $controls) { $Dialog.Controls.Add($c) }
-    [pscustomobject]@{ User = $boxUser; Port = $boxPort; Key = $boxKey; Controls = $controls; Height = 140 }
+    [pscustomobject]@{ User = $boxUser; Port = $boxPort; Key = $boxKey; Forward = $tForward; Controls = $controls; Height = 172 }
 }
 
 # Checks the SSH inputs of the edit dialog; returns the problem as text, or $null when they are fine
@@ -566,8 +571,9 @@ function Show-UiEditDialog($Item) {
         $d.Controls.Add((New-UiLabel 'On: adds a GPU partition and copies the host GPU drivers into the VM before each start. Off: removes the partition and leaves the drivers alone.' ($x + 46) ($y + 30) ($w - 46) 52 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
         $y += 98
         & $line; $y += 18
-        $sshBoxes = Add-MainSshFields $d $x $y $w $true $s.SshUser $s.SshPort $s.SshKeyFile
-        $d.Controls.Add((New-UiLabel 'Used by the SSH button. Empty fields fall back to the SSH settings in Settings.' $x ($y + 134) $w 36 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
+        $forward = if ($null -ne $s.SshForwardAgent) { [bool]$s.SshForwardAgent } else { [bool](Get-HvmConfig $script:UiConfig).SshForwardAgent }
+        $sshBoxes = Add-MainSshFields $d $x $y $w $true $s.SshUser $s.SshPort $s.SshKeyFile $forward
+        $d.Controls.Add((New-UiLabel 'Used by the SSH button. Empty fields fall back to the SSH settings in Settings.' $x ($y + 172) $w 36 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
         $y += $sshBoxes.Height + 44
     } else {
         $rdp = if ($isNew) { $null } else { $Item }
@@ -591,7 +597,7 @@ function Show-UiEditDialog($Item) {
         & $caption 'Drives to share (for example C:;D:)'
         $boxDrives = New-MainField $x ($y + 22) $w $(if ($rdp) { $rdp.Drives } else { "$($g.RdpDrives)" }); $d.Controls.Add($boxDrives); $y += 70
         & $line; $y += 18
-        $sshBoxes = Add-MainSshFields $d $x $y $w $false '' $(if ($rdp) { [int]$rdp.Port } else { 0 }) $(if ($rdp) { $rdp.KeyFile } else { '' })
+        $sshBoxes = Add-MainSshFields $d $x $y $w $false '' $(if ($rdp) { [int]$rdp.Port } else { 0 }) $(if ($rdp) { $rdp.KeyFile } else { '' }) $(if ($rdp) { [bool]$rdp.ForwardAgent } else { [bool]$g.SshForwardAgent })
         $y += $sshBoxes.Height + 8
     }
 
@@ -634,7 +640,7 @@ function Show-UiEditDialog($Item) {
                     try { Rename-VM -Name $Item.Name -NewName $name -ErrorAction Stop }
                     catch { [void][System.Windows.Forms.MessageBox]::Show($d, "Could not rename the VM:`n$($_.Exception.Message)", $d.Text, 'OK', 'Error'); continue }
                 }
-                Set-UiVmSetting $Item.Name $name $scriptPath $tGpu.Checked $sshUser $(if ($sshPort) { [int]$sshPort } else { 0 }) $sshKey
+                Set-UiVmSetting $Item.Name $name $scriptPath $tGpu.Checked $sshUser $(if ($sshPort) { [int]$sshPort } else { 0 }) $sshKey $sshBoxes.Forward.Checked
                 return $true
             }
             $addr = $boxAddr.Text.Trim(); $user = $boxUser.Text.Trim()
@@ -649,7 +655,7 @@ function Show-UiEditDialog($Item) {
             if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
             $entry = [pscustomobject]@{
                 Name = $name; Address = $addr; User = $user
-                Port = $(if ($sshPort) { [int]$sshPort } else { 0 }); KeyFile = $sshKey
+                Port = $(if ($sshPort) { [int]$sshPort } else { 0 }); KeyFile = $sshKey; ForwardAgent = $sshBoxes.Forward.Checked
                 Fullscreen = $tFull.Checked; Multimon = $tMulti.Checked; Clipboard = $tClip.Checked
                 Microphone = $tMic.Checked; Printers = $tPrint.Checked; Smartcards = $tCards.Checked; Webauthn = $tKeys.Checked; Drives = $drives
             }
