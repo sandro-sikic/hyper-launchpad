@@ -1,0 +1,932 @@
+﻿BeforeAll {
+    # Stubs for Windows-only commands so they can be mocked on any OS
+    foreach ($n in 'Get-VM', 'Get-VMNetworkAdapter', 'Get-VMSwitch', 'Get-VMGpuPartitionAdapter',
+                   'Add-VMGpuPartitionAdapter', 'Set-VMGpuPartitionAdapter', 'Set-VM', 'Get-CimInstance',
+                   'Get-VMHardDiskDrive', 'Mount-VHD', 'Dismount-VHD', 'Start-VM', 'Stop-VM',
+                   'New-SelfSignedCertificate', 'robocopy', 'reg.exe', 'rdpsign.exe', 'Remove-VMGpuPartitionAdapter') {
+        Set-Item -Path "function:global:$n" -Value ([scriptblock]::Create('')) -Force
+    }
+    Set-Item -Path 'function:global:Get-Partition' -Force -Value ([scriptblock]::Create('param($DiskNumber, $PartitionNumber)'))
+    foreach ($n in 'Get-Disk', 'Set-Disk', 'Add-PartitionAccessPath') {
+        Set-Item -Path "function:global:$n" -Force -Value ([scriptblock]::Create(
+            'param([Parameter(ValueFromPipeline)]$InputObject, $IsOffline, $IsReadOnly, [switch]$AssignDriveLetter) process {}'))
+    }
+    . (Join-Path $PSScriptRoot '..' 'HyperVManager.Platform.ps1')
+    . (Join-Path $PSScriptRoot '..' 'HyperVManager.Core.ps1')
+
+    function New-Cfg([hashtable]$Override = @{}) {
+        $c = Get-HvmDefaultConfig
+        foreach ($k in $Override.Keys) { $c[$k] = $Override[$k] }
+        $c
+    }
+
+    # Stand-in for the process object Start-Process -PassThru returns
+    function New-FakeProc([int]$Exit = 0, [bool]$Finishes = $true, [bool]$KillThrows = $false) {
+        $p = [pscustomobject]@{ ExitCode = $Exit; Finishes = $Finishes; KillThrows = $KillThrows; Killed = $false }
+        Add-Member -InputObject $p -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) $this.Finishes }
+        Add-Member -InputObject $p -MemberType ScriptMethod -Name Kill -Value { if ($this.KillThrows) { throw 'cannot kill' }; $this.Killed = $true }
+        $p
+    }
+}
+
+Describe 'Get-HvmDefaultConfig' {
+    It 'has the documented defaults' {
+        $c = Get-HvmDefaultConfig
+        $c.GpuFilter | Should -Be 'NVIDIA'
+        $c.ConnectMode | Should -Be 'rdp'
+        $c.EnableGpu | Should -BeTrue
+        $c.PreLaunchTimeoutSeconds | Should -Be 300
+    }
+    It 'points at config.json next to the scripts' {
+        (Get-HvmDefaultConfig).ConfigFile | Should -Be (Get-HvmConfigPath)
+        Get-HvmConfigPath | Should -BeLike '*config.json'
+    }
+    It 'has no separate cache or settings file any more' {
+        $c = Get-HvmDefaultConfig
+        $c.Contains('CacheFile') | Should -BeFalse
+        $c.Contains('VmSettingsFile') | Should -BeFalse
+    }
+}
+
+Describe 'Get-HvmTunableSettings' {
+    It 'lists the settings but not the per-run values' {
+        $t = Get-HvmTunableSettings
+        $t.GpuFilter | Should -Be 'NVIDIA'
+        $t.Contains('RdpFullscreen') | Should -BeTrue
+        $t.Contains('ConfigFile') | Should -BeFalse
+        $t.Contains('EnableGpu') | Should -BeFalse
+        $t.TrayHintShown | Should -BeFalse     # the tray notice has not been shown yet in a fresh config
+    }
+}
+
+Describe 'Read-HvmConfigFile' {
+    BeforeEach {
+        $script:f = Join-Path $TestDrive 'config.json'
+        Remove-Item $script:f -ErrorAction SilentlyContinue
+    }
+    It 'gives empty sections without a file or path' {
+        foreach ($p in $script:f, '') {
+            $d = Read-HvmConfigFile $p
+            $d.Settings.Count | Should -Be 0
+            @($d.Vms).Count | Should -Be 0
+            @($d.Connections).Count | Should -Be 0
+            $d.GpuCache | Should -BeNullOrEmpty
+        }
+    }
+    It 'reads every section' {
+        Set-Content $script:f '{"Settings":{"GpuFilter":"AMD"},"Vms":[{"Name":"a","Gpu":false}],"Connections":[{"Name":"c","Address":"h"},{"Name":"d","Address":"i"}],"GpuCache":{"Key":"k","Files":["x"]}}'
+        $d = Read-HvmConfigFile $script:f
+        $d.Settings.GpuFilter | Should -Be 'AMD'
+        @($d.Vms).Count | Should -Be 1
+        @($d.Connections).Count | Should -Be 2
+        $d.GpuCache.Key | Should -Be 'k'
+    }
+    It 'accepts a file with only some sections' {
+        Set-Content $script:f '{"Vms":[{"Name":"a"}]}'
+        $d = Read-HvmConfigFile $script:f
+        @($d.Vms).Count | Should -Be 1
+        @($d.Connections).Count | Should -Be 0
+    }
+    It 'falls back to empty sections and warns when the file is broken' {
+        Mock Write-HvmLog {}
+        Set-Content $script:f 'this is not json'
+        (Read-HvmConfigFile $script:f).Settings.Count | Should -Be 0
+        Should -Invoke Write-HvmLog -Times 1 -ParameterFilter { $Message -like '*Could not read*' }
+    }
+    It 'throws instead when -Strict is used on a broken file' {
+        Set-Content $script:f 'this is not json'
+        { Read-HvmConfigFile $script:f -Strict } | Should -Throw '*not valid JSON*'
+    }
+}
+
+Describe 'Update-HvmConfigFile' {
+    BeforeEach {
+        $script:f = Join-Path $TestDrive 'sub\config.json'
+        Remove-Item (Split-Path $script:f) -Recurse -ErrorAction SilentlyContinue
+    }
+    It 'creates the file and its folder, listing every default setting' {
+        Update-HvmConfigFile $script:f { param($data) $data.Vms = @([pscustomobject]@{ Name = 'a'; Gpu = $false }) }
+        $d = Read-HvmConfigFile $script:f
+        $d.Settings.GpuFilter | Should -Be 'NVIDIA'
+        @($d.Vms)[0].Name | Should -Be 'a'
+        Test-Path "$($script:f).tmp" | Should -BeFalse
+    }
+    It 'keeps what other sections already hold' {
+        Update-HvmConfigFile $script:f { param($data) $data.Connections = @([pscustomobject]@{ Name = 'c'; Address = 'h' }) }
+        Update-HvmConfigFile $script:f { param($data) $data.GpuCache = [ordered]@{ Key = 'k'; Files = @('x') } }
+        $d = Read-HvmConfigFile $script:f
+        @($d.Connections)[0].Name | Should -Be 'c'
+        $d.GpuCache.Key | Should -Be 'k'
+    }
+    It 'keeps single entries and empty lists as lists' {
+        Update-HvmConfigFile $script:f { param($data) $data.Vms = @([pscustomobject]@{ Name = 'a' }); $data.GpuCache = [ordered]@{ Key = 'k'; Files = @('only') } }
+        $raw = Get-Content $script:f -Raw
+        $raw | Should -Match '"Vms":\s*\['
+        $raw | Should -Match '"Connections":\s*\[\s*\]'
+        $raw | Should -Match '"Files":\s*\[\s*"only"\s*\]'
+    }
+    It 'keeps the user''s own settings values' {
+        Update-HvmConfigFile $script:f { param($data) $data.Settings = [ordered]@{ GpuFilter = 'AMD' } }
+        Update-HvmConfigFile $script:f { param($data) $data.Vms = @() }
+        (Read-HvmConfigFile $script:f).Settings.GpuFilter | Should -Be 'AMD'
+    }
+    It 'refuses to overwrite a file it cannot read' {
+        New-Item -ItemType Directory -Path (Split-Path $script:f) | Out-Null
+        Set-Content $script:f 'precious but broken'
+        { Update-HvmConfigFile $script:f { param($data) $data.Vms = @() } } | Should -Throw '*not valid JSON*'
+        Get-Content $script:f -Raw | Should -BeLike 'precious but broken*'
+    }
+    It 'passes on an error from the change and releases the lock' {
+        { Update-HvmConfigFile $script:f { param($data) throw 'nope' } } | Should -Throw 'nope'
+        { Update-HvmConfigFile $script:f { param($data) } } | Should -Not -Throw
+    }
+    It 'recovers from a lock left behind by a crashed process' {
+        # a thread that takes the lock and ends without releasing it = what a crashed process leaves behind
+        if (-not ('HvmAbandonLock' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System.Threading;
+public static class HvmAbandonLock {
+    public static void Take(string name) {
+        Thread t = new Thread(delegate() { Mutex m = new Mutex(false, name); m.WaitOne(); });
+        t.Start(); t.Join();
+    }
+}
+'@
+        }
+        [HvmAbandonLock]::Take('Global\HyperVManager-Config')
+        { Update-HvmConfigFile $script:f { param($data) } } | Should -Not -Throw
+        Test-Path $script:f | Should -BeTrue
+    }
+    It 'gives up when the lock stays taken' {
+        Mock New-Object { [pscustomobject]@{} | Add-Member -MemberType ScriptMethod -Name WaitOne -Value { param($ms) $false } -PassThru |
+                          Add-Member -MemberType ScriptMethod -Name Dispose -Value {} -PassThru } -ParameterFilter { $TypeName -like '*Mutex*' }
+        { Update-HvmConfigFile $script:f { param($data) } } | Should -Throw '*locked*'
+    }
+}
+
+Describe 'Initialize-HvmConfigFile' {
+    It 'creates a new config.json with all settings, and leaves an existing one alone' {
+        $f = Join-Path $TestDrive 'init-config.json'
+        Initialize-HvmConfigFile $f
+        (Read-HvmConfigFile $f).Settings.RdpWaitSeconds | Should -Be 180
+        Set-Content $f '{"Settings":{"RdpWaitSeconds":5}}'
+        Initialize-HvmConfigFile $f
+        (Read-HvmConfigFile $f).Settings.RdpWaitSeconds | Should -Be 5
+    }
+}
+
+Describe 'Get-HvmConfig' {
+    BeforeEach {
+        $script:f = Join-Path $TestDrive 'cfg.json'
+        Remove-Item $script:f -ErrorAction SilentlyContinue
+    }
+    It 'is the defaults when the file has no settings' {
+        $c = Get-HvmConfig $script:f
+        $c.GpuFilter | Should -Be 'NVIDIA'
+        $c.ConfigFile | Should -Be $script:f
+    }
+    It 'uses the default config file path when none is given' {
+        (Get-HvmConfig).ConfigFile | Should -Be (Get-HvmConfigPath)
+    }
+    It 'applies saved settings, converted to the type of the default' {
+        Set-Content $script:f '{"Settings":{"GpuFilter":"AMD","RdpFullscreen":false,"RdpWaitSeconds":"45","RdpClipboard":"false","RdpPrinters":"true","RdpUser":null}}'
+        $c = Get-HvmConfig $script:f
+        $c.GpuFilter | Should -Be 'AMD'
+        $c.RdpFullscreen | Should -BeFalse
+        $c.RdpWaitSeconds | Should -Be 45
+        $c.RdpWaitSeconds | Should -BeOfType [int]
+        $c.RdpClipboard | Should -BeFalse
+        $c.RdpPrinters | Should -BeTrue
+        $c.RdpUser | Should -Be ''
+    }
+    It 'ignores unknown keys, per-run keys and invalid values (with a warning)' {
+        Mock Write-HvmLog {}
+        Set-Content $script:f '{"Settings":{"Nonsense":1,"EnableGpu":false,"ConfigFile":"elsewhere","RdpWaitSeconds":"abc","RdpSign":"maybe"}}'
+        $c = Get-HvmConfig $script:f
+        $c.EnableGpu | Should -BeTrue
+        $c.ConfigFile | Should -Be $script:f
+        $c.RdpWaitSeconds | Should -Be 180
+        $c.RdpSign | Should -BeTrue
+        Should -Invoke Write-HvmLog -Times 2 -ParameterFilter { $Message -like '*invalid setting*' }
+    }
+}
+
+Describe 'Get-HvmVmSettings' {
+    BeforeEach {
+        $script:f = Join-Path $TestDrive 'vm-config.json'
+        Remove-Item $script:f -ErrorAction SilentlyContinue
+    }
+    It 'defaults to no script and GPU on without a file' {
+        $s = Get-HvmVmSettings 'a' $script:f
+        $s.PreLaunchScript | Should -Be ''
+        $s.Gpu | Should -BeTrue
+    }
+    It 'defaults when no file is configured' {
+        (Get-HvmVmSettings 'a' '').Gpu | Should -BeTrue
+    }
+    It 'reads the entry of the VM' {
+        Set-Content $script:f '{"Vms":[{"Name":"a","PreLaunchScript":"C:\\x.ps1","Gpu":false},{"Name":"b","PreLaunchScript":"","Gpu":true}]}'
+        $a = Get-HvmVmSettings 'a' $script:f
+        $a.PreLaunchScript | Should -Be 'C:\x.ps1'
+        $a.Gpu | Should -BeFalse
+        (Get-HvmVmSettings 'b' $script:f).Gpu | Should -BeTrue
+    }
+    It 'uses the defaults for a VM without an entry' {
+        Set-Content $script:f '{"Vms":[{"Name":"a","PreLaunchScript":"C:\\x.ps1","Gpu":false}]}'
+        $s = Get-HvmVmSettings 'other' $script:f
+        $s.PreLaunchScript | Should -Be ''
+        $s.Gpu | Should -BeTrue
+    }
+    It 'keeps the default for fields an entry leaves out' {
+        Set-Content $script:f '{"Vms":[{"Name":"a"}]}'
+        $s = Get-HvmVmSettings 'a' $script:f
+        $s.PreLaunchScript | Should -Be ''
+        $s.Gpu | Should -BeTrue
+    }
+}
+Describe 'Remove-HvmGpuAdapter' {
+    BeforeEach { Mock Remove-VMGpuPartitionAdapter {} }
+    It 'removes an existing adapter' {
+        Mock Get-VMGpuPartitionAdapter { [pscustomobject]@{ Id = 1 } }
+        Remove-HvmGpuAdapter 'vm'
+        Should -Invoke Remove-VMGpuPartitionAdapter -Times 1
+    }
+    It 'does nothing when there is no adapter' {
+        Mock Get-VMGpuPartitionAdapter { }
+        Remove-HvmGpuAdapter 'vm'
+        Should -Invoke Remove-VMGpuPartitionAdapter -Times 0
+    }
+}
+
+Describe 'Invoke-HvmPreLaunchScript' {
+    BeforeEach {
+        $script:proc = New-FakeProc
+        $script:started = $null
+        Mock Start-Process { $script:started = @{ File = $FilePath; Args = $ArgumentList; Dir = $WorkingDirectory }; $script:proc }
+        $script:ps1 = Join-Path $TestDrive 'pre launch.ps1'; Set-Content $script:ps1 'exit 0'
+        $script:bat = Join-Path $TestDrive 'pre.bat'; Set-Content $script:bat '@echo off'
+    }
+    It 'does nothing without a script' {
+        Invoke-HvmPreLaunchScript 'vm' ''
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'throws when the script is missing' {
+        { Invoke-HvmPreLaunchScript 'vm' (Join-Path $TestDrive 'nope.ps1') } | Should -Throw '*not found*'
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'rejects other file types' {
+        $txt = Join-Path $TestDrive 'a.txt'; Set-Content $txt 'x'
+        { Invoke-HvmPreLaunchScript 'vm' $txt } | Should -Throw '*Unsupported*'
+    }
+    It 'runs a ps1 through powershell with the VM name as argument' {
+        Invoke-HvmPreLaunchScript 'my vm' $script:ps1
+        $script:started.File | Should -Be 'powershell.exe'
+        $script:started.Args | Should -Contain '-File'
+        $script:started.Args | Should -Contain "`"$($script:ps1)`""
+        $script:started.Args | Should -Contain '"my vm"'
+        $script:started.Dir | Should -Be $TestDrive
+    }
+    It 'runs a bat through cmd.exe' {
+        Invoke-HvmPreLaunchScript 'vm' $script:bat
+        $script:started.File | Should -Be 'cmd.exe'
+        $script:started.Args[0] | Should -Be '/c'
+        $script:started.Args[1] | Should -BeLike '*pre.bat*vm*'
+    }
+    It 'throws with the script output when it fails' {
+        $script:proc = New-FakeProc 3
+        Mock Start-Process { Set-Content -LiteralPath $RedirectStandardError 'disk full'; $script:proc }
+        { Invoke-HvmPreLaunchScript 'vm' $script:ps1 } | Should -Throw '*exit code 3*not started*Output: disk full*'
+    }
+    It 'throws without output text when the failing script printed nothing' {
+        $script:proc = New-FakeProc 1
+        $err = $null
+        try { Invoke-HvmPreLaunchScript 'vm' $script:ps1 } catch { $err = $_.Exception.Message }
+        $err | Should -BeLike '*exit code 1*'
+        $err | Should -Not -BeLike '*Output:*'
+    }
+    It 'stops a script that runs too long' {
+        $script:proc = New-FakeProc 0 $false
+        { Invoke-HvmPreLaunchScript 'vm' $script:ps1 5 } | Should -Throw '*did not finish within 5 seconds*'
+        $script:proc.Killed | Should -BeTrue
+    }
+    It 'still reports the timeout when the process cannot be killed' {
+        $script:proc = New-FakeProc 0 $false $true
+        { Invoke-HvmPreLaunchScript 'vm' $script:ps1 5 } | Should -Throw '*did not finish*'
+    }
+}
+
+Describe 'Get-HvmVmList' {
+    It 'returns name and state sorted by name' {
+        Mock Get-VM { [pscustomobject]@{ Name = 'b'; State = 'Off' }; [pscustomobject]@{ Name = 'a'; State = 'Running' } }
+        $l = Get-HvmVmList
+        $l.Name | Should -Be 'a', 'b'
+        $l[0].State | Should -Be 'Running'
+    }
+    It 'returns the configured size and the live usage' {
+        Mock Get-VM { [pscustomobject]@{ Name = 'a'; State = 'Running'; ProcessorCount = 4; MemoryStartup = 8GB; CPUUsage = 17; MemoryAssigned = 3GB; MemoryDemand = 2GB } }
+        $v = @(Get-HvmVmList)[0]
+        $v.Cpus | Should -Be 4
+        $v.RamBytes | Should -Be 8GB
+        $v.CpuUsage | Should -Be 17
+        $v.RamUsedBytes | Should -Be 3GB
+        $v.RamDemandBytes | Should -Be 2GB
+    }
+    It 'treats values a VM does not report as zero' {
+        Mock Get-VM { [pscustomobject]@{ Name = 'a'; State = 'Off' } }
+        $v = @(Get-HvmVmList)[0]
+        $v.Cpus | Should -Be 0
+        $v.RamUsedBytes | Should -Be 0
+        $v.RamDemandBytes | Should -Be 0
+    }
+}
+
+Describe 'Write-HvmLog' {
+    It 'emits an information record tagged with the color' {
+        $r = Write-HvmLog 'hi' 'Green' 6>&1
+        $r.MessageData | Should -Be 'hi'
+        $r.Tags | Should -Be 'Green'
+    }
+}
+
+Describe 'Invoke-HvmReg' {
+    It 'is true when reg.exe exits 0' {
+        Mock reg.exe { $global:LASTEXITCODE = 0 }
+        Invoke-HvmReg query x | Should -BeTrue
+    }
+    It 'is false when reg.exe fails' {
+        Mock reg.exe { $global:LASTEXITCODE = 1 }
+        Invoke-HvmReg query x | Should -BeFalse
+    }
+}
+
+Describe 'Test-HvmTcpPort' {
+    It 'is true for an open port' {
+        $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $l.Start()
+        try { Test-HvmTcpPort '127.0.0.1' $l.LocalEndpoint.Port 2000 | Should -BeTrue } finally { $l.Stop() }
+    }
+    It 'is false for a closed port' {
+        $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
+        Test-HvmTcpPort '127.0.0.1' $port 2000 | Should -BeFalse
+    }
+}
+
+Describe 'Add-HvmCertToStore' {
+    BeforeEach {
+        $script:added = 0; $script:closed = 0; $script:existing = @()
+        $store = [pscustomobject]@{}
+        $store | Add-Member ScriptProperty Certificates { $script:existing }
+        $store | Add-Member ScriptMethod Open { param($m) }
+        $store | Add-Member ScriptMethod Add { param($c) $script:added++ }
+        $store | Add-Member ScriptMethod Close { $script:closed++ }
+        $script:fakeStore = $store
+        Mock New-Object { if ($TypeName -like '*X509Store') { $script:fakeStore } else { 'cert2' } }
+    }
+    It 'adds a missing certificate' {
+        Add-HvmCertToStore 'Root' ([pscustomobject]@{ Thumbprint = 'A'; RawData = [byte[]](1, 2) })
+        $script:added | Should -Be 1
+        $script:closed | Should -Be 1
+    }
+    It 'skips a certificate that is already there' {
+        $script:existing = @([pscustomobject]@{ Thumbprint = 'A' })
+        Add-HvmCertToStore 'Root' ([pscustomobject]@{ Thumbprint = 'A'; RawData = [byte[]](1, 2) })
+        $script:added | Should -Be 0
+        $script:closed | Should -Be 1
+    }
+}
+
+Describe 'Assert-HvmBlankPasswordSafe' {
+    It 'passes for internal switches and unplugged adapters' {
+        Mock Get-VMNetworkAdapter { [pscustomobject]@{ SwitchName = '' }; [pscustomobject]@{ SwitchName = 'Default' } }
+        Mock Get-VMSwitch { [pscustomobject]@{ Name = 'Default'; SwitchType = 'Internal' } }
+        { Assert-HvmBlankPasswordSafe 'vm' } | Should -Not -Throw
+    }
+    It 'passes when the switch cannot be found' {
+        Mock Get-VMNetworkAdapter { [pscustomobject]@{ SwitchName = 'Gone' } }
+        Mock Get-VMSwitch { $null }
+        { Assert-HvmBlankPasswordSafe 'vm' } | Should -Not -Throw
+    }
+    It 'refuses an external switch' {
+        Mock Get-VMNetworkAdapter { [pscustomobject]@{ SwitchName = 'Ext' } }
+        Mock Get-VMSwitch { [pscustomobject]@{ Name = 'Ext'; SwitchType = 'External' } }
+        { Assert-HvmBlankPasswordSafe 'vm' } | Should -Throw '*External switch*'
+    }
+}
+
+Describe 'Initialize-HvmGpuAdapter' {
+    It 'does nothing when an adapter exists' {
+        Mock Get-VMGpuPartitionAdapter { 'adapter' }
+        Mock Add-VMGpuPartitionAdapter {}
+        Initialize-HvmGpuAdapter 'vm'
+        Should -Invoke Add-VMGpuPartitionAdapter -Times 0
+    }
+    It 'adds and configures an adapter when missing' {
+        Mock Get-VMGpuPartitionAdapter { $null }
+        Mock Add-VMGpuPartitionAdapter {}
+        Mock Set-VMGpuPartitionAdapter {}
+        Mock Set-VM {}
+        Initialize-HvmGpuAdapter 'vm'
+        Should -Invoke Add-VMGpuPartitionAdapter -Times 1
+        Should -Invoke Set-VMGpuPartitionAdapter -Times 1
+        Should -Invoke Set-VM -Times 1
+    }
+}
+
+Describe 'Get-HvmHostGpus' {
+    BeforeEach {
+        Mock Get-CimInstance {
+            [pscustomobject]@{ DeviceName = 'NVIDIA RTX' }
+            [pscustomobject]@{ DeviceName = 'Intel UHD' }
+            [pscustomobject]@{ DeviceName = 'Microsoft Basic Display Adapter' }
+        }
+    }
+    It 'filters by name' { @(Get-HvmHostGpus 'NVIDIA').DeviceName | Should -Be 'NVIDIA RTX' }
+    It 'returns all physical GPUs without a filter' { @(Get-HvmHostGpus '').Count | Should -Be 2 }
+    It 'throws when nothing matches' { { Get-HvmHostGpus 'AMD' } | Should -Throw '*No matching GPU*' }
+}
+
+Describe 'Get-HvmDriverStoreDirs' {
+    BeforeEach {
+        $script:dir = 'c:\windows\system32\driverstore\filerepository\nv_dispi.inf_amd64_abc'
+        Mock Get-CimInstance {
+            [pscustomobject]@{ PNPDeviceID = 'dev1'; InstalledDisplayDrivers = "c:\windows\system32\foo.dll,$script:dir\nvd3dum.dll" }
+            [pscustomobject]@{ PNPDeviceID = 'dev2'; InstalledDisplayDrivers = 'nothing' }
+        }
+        Mock Test-Path { $true }
+    }
+    It 'uses the folder of the installed display driver' {
+        $g = [pscustomobject]@{ DeviceID = 'dev1'; DeviceName = 'NV'; DriverVersion = '1'; InfName = 'oem1.inf' }
+        Get-HvmDriverStoreDirs @($g, $g) | Should -Be $script:dir
+    }
+    It 'falls back to the driver database' {
+        Mock Get-ItemProperty { [pscustomobject]@{ Active = 'nv_active' } }
+        $g = [pscustomobject]@{ DeviceID = 'dev2'; DeviceName = 'NV'; DriverVersion = '1'; InfName = 'oem1.inf' }
+        Get-HvmDriverStoreDirs @($g) | Should -BeLike '*nv_active'
+    }
+    It 'throws when the database has no active package' {
+        Mock Get-ItemProperty { $null }
+        $g = [pscustomobject]@{ DeviceID = 'dev2'; DeviceName = 'NV'; DriverVersion = '1'; InfName = 'oem1.inf' }
+        { Get-HvmDriverStoreDirs @($g) } | Should -Throw '*active driver folder*'
+    }
+    It 'throws without an INF name' {
+        $g = [pscustomobject]@{ DeviceID = 'dev2'; DeviceName = 'NV'; DriverVersion = '1'; InfName = '' }
+        { Get-HvmDriverStoreDirs @($g) } | Should -Throw '*active driver folder*'
+    }
+    It 'throws when the folder does not exist' {
+        Mock Test-Path { $false }
+        $g = [pscustomobject]@{ DeviceID = 'dev1'; DeviceName = 'NV'; DriverVersion = '1'; InfName = 'x' }
+        { Get-HvmDriverStoreDirs @($g) } | Should -Throw '*active driver folder*'
+    }
+}
+
+Describe 'Get-HvmLooseDriverFiles' {
+    BeforeEach {
+        $script:gpu = [pscustomobject]@{ DeviceID = 'dev1'; DriverVersion = '1.0'; InfName = 'oem1.inf' }
+        $script:key = 'v2;dev1|1.0|oem1.inf'
+        $script:real = Join-Path $TestDrive 'real.dll'
+        Set-Content $script:real 'x'
+        $script:cache = Join-Path $TestDrive 'cache-config.json'
+        Remove-Item $script:cache -ErrorAction SilentlyContinue
+        Mock Get-CimInstance {
+            [pscustomobject]@{ Antecedent = [pscustomobject]@{ DeviceID = 'dev1' }; Dependent = [pscustomobject]@{ Name = 'c:\a\x.dll' } }
+            [pscustomobject]@{ Antecedent = [pscustomobject]@{ DeviceID = 'dev1' }; Dependent = [pscustomobject]@{ Name = 'c:\windows\system32\driverstore\y.sys' } }
+            [pscustomobject]@{ Antecedent = [pscustomobject]@{ DeviceID = 'dev1' }; Dependent = [pscustomobject]@{ Name = $null } }
+            [pscustomobject]@{ Antecedent = [pscustomobject]@{ DeviceID = 'other' }; Dependent = [pscustomobject]@{ Name = 'c:\b\z.dll' } }
+        }
+    }
+    It 'uses a valid cache' {
+        Set-Content $script:cache (@{ GpuCache = @{ Key = $script:key; Files = @($script:real) } } | ConvertTo-Json -Depth 4)
+        Get-HvmLooseDriverFiles @($script:gpu) $script:cache | Should -Be $script:real
+        Should -Invoke Get-CimInstance -Times 0
+    }
+    It 'rescans when the key differs, and rewrites the cache' {
+        Set-Content $script:cache (@{ GpuCache = @{ Key = 'old'; Files = @($script:real) } } | ConvertTo-Json -Depth 4)
+        Get-HvmLooseDriverFiles @($script:gpu) $script:cache | Should -Be 'c:\a\x.dll'
+        (Read-HvmConfigFile $script:cache).GpuCache.Key | Should -Be $script:key
+    }
+    It 'rescans when the cache has no file list' {
+        Set-Content $script:cache (@{ GpuCache = @{ Key = $script:key } } | ConvertTo-Json -Depth 4)
+        Get-HvmLooseDriverFiles @($script:gpu) $script:cache | Should -Be 'c:\a\x.dll'
+    }
+    It 'rescans when a cached file is gone' {
+        Set-Content $script:cache (@{ GpuCache = @{ Key = $script:key; Files = @('/no/such/file') } } | ConvertTo-Json -Depth 4)
+        Get-HvmLooseDriverFiles @($script:gpu) $script:cache | Should -Be 'c:\a\x.dll'
+    }
+    It 'rescans when the file has no cache yet, and keeps the other sections' {
+        Set-Content $script:cache '{"Vms":[{"Name":"keep me"}]}'
+        Get-HvmLooseDriverFiles @($script:gpu) $script:cache | Should -Be 'c:\a\x.dll'
+        $d = Read-HvmConfigFile $script:cache
+        @($d.Vms)[0].Name | Should -Be 'keep me'
+        $d.GpuCache.Files | Should -Be 'c:\a\x.dll'
+    }
+    It 'rescans when the config file is unreadable (and does not overwrite it)' {
+        Set-Content $script:cache '{ not json'
+        Get-HvmLooseDriverFiles @($script:gpu) $script:cache | Should -Be 'c:\a\x.dll'
+        Get-Content $script:cache -Raw | Should -BeLike '{ not json*'
+    }
+    It 'works without a config file' {
+        Get-HvmLooseDriverFiles @($script:gpu) '' | Should -Be 'c:\a\x.dll'
+    }
+    It 'warns when the cache cannot be written' {
+        Mock Set-Content { throw 'denied' }
+        Get-HvmLooseDriverFiles @($script:gpu) (Join-Path $TestDrive 'w.json') | Should -Be 'c:\a\x.dll'
+    }
+}
+Describe 'Find-HvmWindowsDrive' {
+    BeforeEach {
+        Mock Add-PartitionAccessPath {}
+        Mock Test-Path { $DriveLetter = "$Path".Substring(0, 1); $DriveLetter -eq 'E' }
+    }
+    It 'skips non data partitions, assigns missing letters and finds Windows' {
+        Mock Get-Partition {
+            if ($PartitionNumber) { return [pscustomobject]@{ Type = 'Basic'; DriveLetter = 'E'; PartitionNumber = 2 } }
+            [pscustomobject]@{ Type = 'Recovery'; DriveLetter = ''; PartitionNumber = 1 }
+            [pscustomobject]@{ Type = 'Basic'; DriveLetter = 'F'; PartitionNumber = 3 }
+            [pscustomobject]@{ Type = 'Basic'; DriveLetter = ''; PartitionNumber = 2 }
+        }
+        Find-HvmWindowsDrive ([pscustomobject]@{ Number = 5 }) 'x.vhdx' | Should -Be 'E'
+    }
+    It 'throws when the letter could not be assigned or there is no Windows' {
+        Mock Get-Partition {
+            if ($PartitionNumber) { return [pscustomobject]@{ Type = 'Basic'; DriveLetter = ''; PartitionNumber = 2 } }
+            [pscustomobject]@{ Type = 'Basic'; DriveLetter = ''; PartitionNumber = 2 }
+        }
+        { Find-HvmWindowsDrive ([pscustomobject]@{ Number = 5 }) 'x.vhdx' } | Should -Throw '*Could not find a Windows*'
+    }
+}
+
+Describe 'Copy-HvmDrivers' {
+    BeforeEach {
+        $script:rc = 1
+        Mock Test-Path { $true }
+        Mock Remove-Item {}
+        Mock New-Item {}
+        Mock Copy-Item {}
+        Mock robocopy { $global:LASTEXITCODE = $script:rc }
+    }
+    It 'cleans, copies packages and loose files' {
+        Mock Test-Path { $LiteralPath -ne 'missing' -and $true }
+        Mock Split-Path { if ($Leaf) { 'leaf' } else { 'parent' } }
+        Copy-HvmDrivers 'E' @('c:\store\a') @('c:\x\f.dll', 'missing') $true
+        Should -Invoke Remove-Item -Times 1
+        Should -Invoke robocopy -Times 1
+        Should -Invoke Copy-Item -Times 1
+    }
+    It 'does not clean when disabled or when there is nothing to clean' {
+        Mock Split-Path { 'x' }
+        Copy-HvmDrivers 'E' @() @() $false
+        Mock Test-Path { $false }
+        Copy-HvmDrivers 'E' @() @() $true
+        Should -Invoke Remove-Item -Times 0
+    }
+    It 'throws when robocopy fails' {
+        $script:rc = 8
+        Mock Split-Path { 'x' }
+        { Copy-HvmDrivers 'E' @('c:\store\a') @() $false } | Should -Throw '*Copy failed*'
+    }
+}
+
+Describe 'Set-HvmGuestSettings' {
+    BeforeEach {
+        $script:regCalls = @()
+        $script:regFail = @()
+        Mock reg.exe {
+            $line = $args -join ' '
+            $script:regCalls += $line
+            $global:LASTEXITCODE = if ($script:regFail | Where-Object { $line -match $_ }) { 1 } else { 0 }
+            if ($args[0] -eq 'query' -and $args.Count -eq 2) { 'HKLM\GPUP_SYS\ControlSet001'; 'HKLM\GPUP_SYS\Select' }
+            if ($args[0] -eq 'query' -and $args -contains 'RemoteDesktop-UserMode-In-TCP') { '    RemoteDesktop-UserMode-In-TCP    REG_SZ    v2.30|Active=FALSE|Dir=In' }
+            if ($args[0] -eq 'query' -and $args -contains 'RemoteDesktop-UserMode-In-UDP') { '    RemoteDesktop-UserMode-In-UDP    REG_SZ    v2.30|Active=TRUE|Dir=In' }
+        }
+    }
+    It 'applies everything in rdp mode' {
+        Set-HvmGuestSettings 'E' (New-Cfg)
+        $script:regCalls | Should -Contain 'add HKLM\GPUP_SYS\ControlSet001\Control\Terminal Server /v fDenyTSConnections /t REG_DWORD /d 0 /f'
+        ($script:regCalls -match 'Active=TRUE').Count | Should -BeGreaterThan 0
+        $script:regCalls | Should -Contain 'add HKLM\GPUP_SYS\ControlSet001\Control\Lsa /v LimitBlankPasswordUse /t REG_DWORD /d 0 /f'
+        ($script:regCalls -match 'DWMFRAMEINTERVAL /t REG_DWORD /d 15').Count | Should -Be 1
+        ($script:regCalls -match 'AllowedAudioQualityMode /t REG_DWORD /d 2').Count | Should -Be 1
+    }
+    It 'reverts to Windows defaults when features are off' {
+        Set-HvmGuestSettings 'E' (New-Cfg @{ ConnectMode = 'console'; AllowBlankPasswordRdp = $false; Rdp60Fps = $false; RdpHighAudio = $false })
+        ($script:regCalls -match 'fDenyTSConnections').Count | Should -Be 0
+        ($script:regCalls -match 'LimitBlankPasswordUse /t REG_DWORD /d 1').Count | Should -Be 1
+        ($script:regCalls -match 'delete .*DWMFRAMEINTERVAL').Count | Should -Be 1
+        ($script:regCalls -match 'delete .*AllowedAudioQualityMode').Count | Should -Be 1
+    }
+    It 'fails when the SYSTEM hive cannot be loaded' {
+        $script:regFail = 'load HKLM\\GPUP_SYS'
+        { Set-HvmGuestSettings 'E' (New-Cfg) } | Should -Throw '*SYSTEM hive*'
+    }
+    It 'fails when Remote Desktop cannot be enabled' {
+        $script:regFail = 'fDenyTSConnections'
+        { Set-HvmGuestSettings 'E' (New-Cfg) } | Should -Throw '*enable Remote Desktop*'
+    }
+    It 'fails when the blank password rule cannot be changed' {
+        $script:regFail = 'LimitBlankPasswordUse'
+        { Set-HvmGuestSettings 'E' (New-Cfg) } | Should -Throw '*blank password*'
+    }
+    It 'fails when the frame rate cannot be set' {
+        $script:regFail = 'DWMFRAMEINTERVAL'
+        { Set-HvmGuestSettings 'E' (New-Cfg) } | Should -Throw '*frame rate*'
+    }
+    It 'fails when the SOFTWARE hive cannot be loaded' {
+        $script:regFail = 'load HKLM\\GPUP_SW'
+        { Set-HvmGuestSettings 'E' (New-Cfg) } | Should -Throw '*SOFTWARE hive*'
+    }
+    It 'fails when the audio quality cannot be set' {
+        $script:regFail = 'AllowedAudioQualityMode'
+        { Set-HvmGuestSettings 'E' (New-Cfg) } | Should -Throw '*audio quality*'
+    }
+    It 'only warns when a hive cannot be unloaded' {
+        $script:regFail = 'unload'
+        { Set-HvmGuestSettings 'E' (New-Cfg) } | Should -Not -Throw
+    }
+}
+
+Describe 'Install-HvmGuestDrivers' {
+    BeforeEach {
+        Mock Get-VMHardDiskDrive { [pscustomobject]@{ Path = $null }; [pscustomobject]@{ Path = 'd.vhdx' } }
+        Mock Mount-VHD { 'mounted' }
+        Mock Get-Disk { [pscustomobject]@{ Number = 3; IsOffline = $true; IsReadOnly = $true } }
+        Mock Set-Disk {}
+        Mock Find-HvmWindowsDrive { 'E' }
+        Mock Copy-HvmDrivers {}
+        Mock Set-HvmGuestSettings {}
+        Mock Dismount-VHD {}
+    }
+    It 'throws without a disk' {
+        Mock Get-VMHardDiskDrive { }
+        { Install-HvmGuestDrivers 'vm' (New-Cfg) @() @() } | Should -Throw '*no virtual hard disk*'
+    }
+    It 'brings the disk online, copies, applies settings and unmounts' {
+        Install-HvmGuestDrivers 'vm' (New-Cfg) @('a') @('b')
+        Should -Invoke Set-Disk -Times 2
+        Should -Invoke Copy-HvmDrivers -Times 1
+        Should -Invoke Set-HvmGuestSettings -Times 1
+        Should -Invoke Dismount-VHD -Times 1
+    }
+    It 'still applies the guest settings but copies no drivers when GPU is off' {
+        Install-HvmGuestDrivers 'vm' (New-Cfg @{ EnableGpu = $false }) @() @()
+        Should -Invoke Copy-HvmDrivers -Times 0
+        Should -Invoke Set-HvmGuestSettings -Times 1
+        Should -Invoke Dismount-VHD -Times 1
+    }
+    It 'leaves an online writable disk alone' {
+        Mock Get-Disk { [pscustomobject]@{ Number = 3; IsOffline = $false; IsReadOnly = $false } }
+        Install-HvmGuestDrivers 'vm' (New-Cfg) @() @()
+        Should -Invoke Set-Disk -Times 0
+    }
+    It 'unmounts even when something fails' {
+        Mock Find-HvmWindowsDrive { throw 'boom' }
+        { Install-HvmGuestDrivers 'vm' (New-Cfg) @() @() } | Should -Throw 'boom'
+        Should -Invoke Dismount-VHD -Times 1
+    }
+}
+
+Describe 'Initialize-HvmVmForGpu' {
+    BeforeEach {
+        Mock Assert-HvmBlankPasswordSafe {}
+        Mock Initialize-HvmGpuAdapter {}
+        Mock Get-HvmHostGpus { , @('gpu') }
+        Mock Get-HvmDriverStoreDirs { , @('dir') }
+        Mock Get-HvmLooseDriverFiles { , @('file') }
+        Mock Install-HvmGuestDrivers {}
+    }
+    It 'runs every step' {
+        Initialize-HvmVmForGpu 'vm' (New-Cfg)
+        Should -Invoke Assert-HvmBlankPasswordSafe -Times 1
+        Should -Invoke Initialize-HvmGpuAdapter -Times 1
+        Should -Invoke Install-HvmGuestDrivers -Times 1
+    }
+    It 'skips optional steps' {
+        Initialize-HvmVmForGpu 'vm' (New-Cfg @{ AllowBlankPasswordRdp = $false; SetupGpuAdapter = $false })
+        Should -Invoke Assert-HvmBlankPasswordSafe -Times 0
+        Should -Invoke Initialize-HvmGpuAdapter -Times 0
+    }
+    It 'with GPU off removes the adapter and prepares the guest without drivers' {
+        Mock Remove-HvmGpuAdapter {}
+        Initialize-HvmVmForGpu 'vm' (New-Cfg @{ EnableGpu = $false })
+        Should -Invoke Initialize-HvmGpuAdapter -Times 0
+        Should -Invoke Get-HvmHostGpus -Times 0
+        Should -Invoke Remove-HvmGpuAdapter -Times 1
+        Should -Invoke Install-HvmGuestDrivers -Times 1 -ParameterFilter { @($StoreDirs).Count -eq 0 -and @($Files).Count -eq 0 }
+    }
+    It 'with GPU off leaves the adapter alone when adapter setup is disabled' {
+        Mock Remove-HvmGpuAdapter {}
+        Initialize-HvmVmForGpu 'vm' (New-Cfg @{ EnableGpu = $false; SetupGpuAdapter = $false })
+        Should -Invoke Remove-HvmGpuAdapter -Times 0
+        Should -Invoke Install-HvmGuestDrivers -Times 1
+    }
+}
+
+Describe 'Sign-HvmRdpFile' {
+    BeforeEach {
+        $script:rdp = Join-Path $TestDrive 'a.rdp'
+        Set-Content $script:rdp 'full address:s:1.2.3.4'
+        $script:signOn = 2
+        $script:calls = 0
+        $script:cert = [pscustomobject]@{
+            Subject = 'CN=GPU-P Launcher (local RDP signing)'; HasPrivateKey = $true
+            NotAfter = (Get-Date).AddYears(5); Thumbprint = 'TP'; RawData = [byte[]](1, 2, 3)
+        }
+        Mock Get-ChildItem { $script:cert }
+        Mock New-SelfSignedCertificate { $script:cert }
+        Mock Add-HvmCertToStore {}
+        Mock Test-Path { $true }
+        Mock New-Item {}
+        Mock Get-ItemProperty { [pscustomobject]@{ TrustedCertThumbprints = 'TP' } }
+        Mock New-ItemProperty {}
+        Mock rdpsign.exe { $script:calls++; if ($script:calls -ge $script:signOn) { Add-Content $script:rdp 'signature:s:abc' } }
+    }
+    It 'signs with an existing, already trusted certificate (second hash variant)' {
+        Sign-HvmRdpFile $script:rdp | Should -BeTrue
+        Should -Invoke New-SelfSignedCertificate -Times 0
+        Should -Invoke Add-HvmCertToStore -Times 2
+        Should -Invoke New-ItemProperty -Times 0
+        $script:calls | Should -Be 2
+    }
+    It 'creates the certificate and policy when missing' {
+        Mock Get-ChildItem { }
+        Mock Test-Path { $false }
+        Mock Get-ItemProperty { $null }
+        Sign-HvmRdpFile $script:rdp | Should -BeTrue
+        Should -Invoke New-SelfSignedCertificate -Times 1
+        Should -Invoke New-Item -Times 1
+        Should -Invoke New-ItemProperty -Times 1
+    }
+    It 'appends to an existing thumbprint list' {
+        Mock Get-ItemProperty { [pscustomobject]@{ TrustedCertThumbprints = 'OTHER' } }
+        Sign-HvmRdpFile $script:rdp | Should -BeTrue
+        Should -Invoke New-ItemProperty -Times 1 -ParameterFilter { $Value -eq 'OTHER,TP' }
+    }
+    It 'returns false when no variant signs' {
+        $script:signOn = 99
+        Sign-HvmRdpFile $script:rdp | Should -BeFalse
+        $script:calls | Should -Be 3
+    }
+}
+
+Describe 'Wait-HvmRdp' {
+    It 'throws when the deadline has passed' {
+        { Wait-HvmRdp 'vm' 0 } | Should -Throw '*did not accept*'
+    }
+    It 'waits until a reachable address shows up' {
+        $script:tries = 0
+        Mock Get-VMNetworkAdapter { [pscustomobject]@{ IPAddresses = @('169.254.1.1', 'fe80::1', '10.0.0.5') } }
+        Mock Test-HvmTcpPort { $script:tries++; $script:tries -ge 2 }
+        Mock Start-Sleep {}
+        Wait-HvmRdp 'vm' 30 | Should -Be '10.0.0.5'
+        Should -Invoke Start-Sleep -Times 1
+    }
+}
+
+Describe 'Get-HvmRdpLines' {
+    It 'renders the defaults' {
+        $l = Get-HvmRdpLines '1.2.3.4' (New-Cfg)
+        $l | Should -Contain 'full address:s:1.2.3.4'
+        $l | Should -Contain 'screen mode id:i:2'
+        $l | Should -Contain 'use multimon:i:1'
+        $l | Should -Contain 'redirectclipboard:i:1'
+        $l | Should -Contain 'redirectprinters:i:0'
+        $l | Should -Not -Contain 'username:s:x'
+    }
+    It 'honours overrides and the user name' {
+        $l = Get-HvmRdpLines '1.2.3.4' (New-Cfg @{ RdpFullscreen = $false; RdpMultimon = $false; RdpUser = 'bob'; RdpDrives = '*' })
+        $l | Should -Contain 'screen mode id:i:1'
+        $l | Should -Contain 'use multimon:i:0'
+        $l | Should -Contain 'username:s:bob'
+        $l | Should -Contain 'drivestoredirect:s:*'
+    }
+}
+
+Describe 'Connect-HvmVm' {
+    BeforeEach {
+        $env:TEMP = $TestDrive
+        Mock Start-Process {}
+        Mock Wait-HvmRdp { '10.0.0.5' }
+        Mock Sign-HvmRdpFile { $true }
+    }
+    It 'opens the console' {
+        Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'console' })
+        Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -eq 'vmconnect.exe' }
+    }
+    It 'does nothing in none mode' {
+        Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'none' })
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'writes a signed rdp file and starts mstsc' {
+        Connect-HvmVm 'vm' (New-Cfg)
+        (Get-Content (Join-Path $TestDrive 'GPU-VM-vm.rdp') -Raw) | Should -BeLike '*full address:s:10.0.0.5*'
+        Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -eq 'mstsc.exe' }
+    }
+    It 'still connects when signing fails or is off' {
+        Mock Sign-HvmRdpFile { $false }
+        Connect-HvmVm 'vm' (New-Cfg)
+        Mock Sign-HvmRdpFile { throw 'no cert' }
+        Connect-HvmVm 'vm' (New-Cfg)
+        Connect-HvmVm 'vm' (New-Cfg @{ RdpSign = $false })
+        Should -Invoke Start-Process -Times 3
+    }
+}
+
+Describe 'Start-HvmVm' {
+    BeforeEach {
+        Mock Initialize-HvmVmForGpu {}
+        Mock Start-VM {}
+        Mock Connect-HvmVm {}
+        Mock Get-HvmVmSettings { [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true } }
+        Mock Invoke-HvmPreLaunchScript {}
+    }
+    It 'throws for an unknown VM' {
+        Mock Get-VM { }
+        { Start-HvmVm 'nope' (New-Cfg) } | Should -Throw "*No VM named 'nope'*"
+    }
+    It 'only attaches to a running VM' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Running' } }
+        Start-HvmVm 'vm' (New-Cfg)
+        Should -Invoke Initialize-HvmVmForGpu -Times 0
+        Should -Invoke Start-VM -Times 0
+        Should -Invoke Connect-HvmVm -Times 1
+    }
+    It 'refuses other states' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Saved' } }
+        { Start-HvmVm 'vm' (New-Cfg) } | Should -Throw "*state 'Saved'*"
+    }
+    It 'prepares, boots and attaches an off VM (config loaded from config.json)' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
+        Mock Get-HvmConfig { New-Cfg }
+        Start-HvmVm 'vm'
+        Should -Invoke Get-HvmConfig -Times 1
+        Should -Invoke Initialize-HvmVmForGpu -Times 1
+        Should -Invoke Start-VM -Times 1
+        Should -Invoke Connect-HvmVm -Times 1
+    }
+    It 'runs the pre-launch script first, then prepares and boots' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
+        Mock Get-HvmVmSettings { [pscustomobject]@{ PreLaunchScript = 'x.ps1'; Gpu = $true } }
+        $script:order = @()
+        Mock Invoke-HvmPreLaunchScript { $script:order += 'script' }
+        Mock Initialize-HvmVmForGpu { $script:order += 'prepare' }
+        Mock Start-VM { $script:order += 'boot' }
+        Start-HvmVm 'vm' (New-Cfg @{ PreLaunchTimeoutSeconds = 42 })
+        $script:order -join ',' | Should -Be 'script,prepare,boot'
+        Should -Invoke Invoke-HvmPreLaunchScript -Times 1 -ParameterFilter { $VMName -eq 'vm' -and $Script -eq 'x.ps1' -and $TimeoutSeconds -eq 42 }
+    }
+    It 'does not boot the VM when the pre-launch script fails' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
+        Mock Invoke-HvmPreLaunchScript { throw 'script failed' }
+        { Start-HvmVm 'vm' (New-Cfg) } | Should -Throw '*script failed*'
+        Should -Invoke Initialize-HvmVmForGpu -Times 0
+        Should -Invoke Start-VM -Times 0
+        Should -Invoke Connect-HvmVm -Times 0
+    }
+    It 'turns GPU pass-through off for a VM whose settings say so' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
+        Mock Get-HvmVmSettings { [pscustomobject]@{ PreLaunchScript = ''; Gpu = $false } }
+        $cfg = New-Cfg
+        Start-HvmVm 'vm' $cfg
+        Should -Invoke Initialize-HvmVmForGpu -Times 1 -ParameterFilter { $Config.EnableGpu -eq $false }
+        $cfg.EnableGpu | Should -BeTrue    # the caller's config is not modified
+    }
+    It 'keeps GPU pass-through on when the VM settings allow it' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
+        Start-HvmVm 'vm' (New-Cfg)
+        Should -Invoke Initialize-HvmVmForGpu -Times 1 -ParameterFilter { $Config.EnableGpu -eq $true }
+    }
+    It 'cannot be switched on per VM when the global config has GPU off' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
+        Start-HvmVm 'vm' (New-Cfg @{ EnableGpu = $false })
+        Should -Invoke Initialize-HvmVmForGpu -Times 1 -ParameterFilter { $Config.EnableGpu -eq $false }
+    }
+    It 'reads the VM settings from the configured file' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
+        Start-HvmVm 'vm' (New-Cfg @{ ConfigFile = 'S:\my-config.json' })
+        Should -Invoke Get-HvmVmSettings -Times 1 -ParameterFilter { $VMName -eq 'vm' -and $ConfigFile -eq 'S:\my-config.json' }
+    }
+    It 'does not run the pre-launch script when the VM is already running' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Running' } }
+        Start-HvmVm 'vm' (New-Cfg)
+        Should -Invoke Get-HvmVmSettings -Times 0
+        Should -Invoke Invoke-HvmPreLaunchScript -Times 0
+    }
+}
+
+Describe 'Stop-HvmVm' {
+    BeforeEach { Mock Stop-VM {} }
+    It 'throws for an unknown VM' {
+        Mock Get-VM { }
+        { Stop-HvmVm 'nope' } | Should -Throw "*No VM named 'nope'*"
+    }
+    It 'leaves an off VM alone' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
+        Stop-HvmVm 'vm'
+        Should -Invoke Stop-VM -Times 0
+    }
+    It 'shuts a running VM down' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Running' } }
+        Stop-HvmVm 'vm'
+        Should -Invoke Stop-VM -Times 1
+    }
+}

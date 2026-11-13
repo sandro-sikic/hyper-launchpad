@@ -1,0 +1,580 @@
+﻿# Core logic of the Hyper-V manager (no UI): before a VM boots it runs the pre-launch script, sets up GPU
+# acceleration (GPU-P adapter + host driver copy) and Remote Desktop tweaks, then attaches with Remote Desktop.
+#
+# All settings live in ONE file, config.json next to these scripts:
+#   Settings     every tunable value of Get-HvmDefaultConfig (GPU filter, Remote Desktop options, timeouts, ...)
+#   Vms          per VM: PreLaunchScript and the Gpu pass-through switch (written by the Edit window)
+#   Connections  the custom Remote Desktop connections (written by the window)
+#   GpuCache     the host GPU driver file scan, refreshed automatically when the driver changes
+
+function Get-HvmConfigPath { Join-Path $PSScriptRoot 'config.json' }
+
+function Get-HvmDefaultConfig {
+    [ordered]@{
+        GpuFilter             = 'NVIDIA'   # only host GPUs whose name contains this (empty = all)
+        SetupGpuAdapter       = $true      # add + configure a GPU partition adapter if the VM has none
+        CleanOldDrivers       = $true      # wipe previously copied drivers in the VM first
+        ConnectMode           = 'rdp'      # rdp | console | none
+        RdpUser               = ''
+        RdpFullscreen         = $true
+        RdpMultimon           = $true
+        RdpWaitSeconds        = 180
+        RdpFontSmoothing      = $true
+        RdpClipboard          = $true
+        RdpPrinters           = $false
+        RdpMicrophone         = $true
+        RdpSmartcards         = $false
+        RdpWebauthn           = $false
+        RdpDrives             = ''
+        RdpSign               = $true
+        AllowBlankPasswordRdp = $true
+        Rdp60Fps              = $true
+        RdpHighAudio          = $true
+        PreLaunchTimeoutSeconds = 300      # a pre-launch script that runs longer than this is stopped and the start is cancelled
+        TrayHintShown         = $false     # the window sets this to true once it has shown "still running in the tray"; set it back to false to see that notice again
+        # not stored in the Settings section:
+        ConfigFile            = (Get-HvmConfigPath)
+        EnableGpu             = $true      # GPU pass-through for this start; Start-HvmVm overrides it per VM from the Vms section
+    }
+}
+
+# The defaults that belong in the Settings section of config.json
+function Get-HvmTunableSettings {
+    $t = [ordered]@{}
+    $d = Get-HvmDefaultConfig
+    foreach ($k in $d.Keys) { if ($k -notin 'ConfigFile', 'EnableGpu') { $t[$k] = $d[$k] } }
+    $t
+}
+
+# Reads config.json. A missing file gives empty sections. An unreadable file also gives empty sections (with a
+# warning), or throws with -Strict so that nothing writes over a file that could not be understood.
+function Read-HvmConfigFile([string]$Path, [switch]$Strict) {
+    $data = [ordered]@{ Settings = [ordered]@{}; Vms = @(); Connections = @(); GpuCache = $null }
+    if ($Path -and (Test-Path -LiteralPath $Path)) {
+        try {
+            $parsed = ConvertFrom-Json (Get-Content -LiteralPath $Path -Raw)
+            if ($parsed.Settings) { foreach ($prop in $parsed.Settings.PSObject.Properties) { $data.Settings[$prop.Name] = $prop.Value } }
+            $data.Vms = @(@($parsed.Vms) | Where-Object { $_ })
+            $data.Connections = @(@($parsed.Connections) | Where-Object { $_ })
+            if ($parsed.GpuCache) { $data.GpuCache = $parsed.GpuCache }
+        } catch {
+            if ($Strict) { throw "The settings file '$Path' is not valid JSON ($($_.Exception.Message)). Fix or delete it." }
+            Write-HvmLog "Could not read $Path ($($_.Exception.Message)), using the defaults." 'Yellow'
+        }
+    }
+    $data
+}
+
+# Read-modify-write of config.json under a lock (the window and the Start job are separate processes), written
+# through a temp file so a crash cannot leave half a file. $Change gets the data and edits its sections.
+function Update-HvmConfigFile([string]$Path, [scriptblock]$Change) {
+    $mutex = New-Object System.Threading.Mutex($false, 'Global\HyperVManager-Config')
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne(10000) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw 'The settings file is locked by another process, try again.' }
+        $data = Read-HvmConfigFile $Path -Strict
+        & $Change $data
+        if (-not $data.Settings.Count) { $data.Settings = Get-HvmTunableSettings }     # a new file lists every setting so it can be edited
+        $dir = Split-Path -Parent $Path
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $tmp = "$Path.tmp"
+        ConvertTo-Json -InputObject $data -Depth 6 | Set-Content -LiteralPath $tmp -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
+    } finally {
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+# Creates config.json with all default settings if it does not exist yet
+function Initialize-HvmConfigFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { Update-HvmConfigFile $Path { param($data) } }
+}
+
+# The defaults, overridden by the Settings section of config.json (values are converted to the default's type)
+function Get-HvmConfig([string]$ConfigFile) {
+    $cfg = Get-HvmDefaultConfig
+    if ($ConfigFile) { $cfg.ConfigFile = $ConfigFile }
+    $saved = (Read-HvmConfigFile $cfg.ConfigFile).Settings
+    foreach ($key in @($cfg.Keys)) {
+        if ($key -in 'ConfigFile', 'EnableGpu' -or -not $saved.Contains($key)) { continue }
+        $default = $cfg[$key]; $value = $saved[$key]
+        try {
+            $cfg[$key] = if ($default -is [bool]) { if ($value -is [string]) { [bool]::Parse($value) } else { [bool]$value } }
+                         elseif ($default -is [int]) { [int]$value }
+                         else { "$value" }
+        } catch { Write-HvmLog "Ignoring the invalid setting '$key' in the settings file." 'Yellow' }
+    }
+    $cfg
+}
+
+# Per-VM settings saved by the manager window (Edit): a pre-launch script and the GPU pass-through switch.
+# A VM without an entry (or an unreadable file) gets the defaults: no script, GPU pass-through on.
+function Get-HvmVmSettings([string]$VMName, [string]$ConfigFile) {
+    $settings = [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true }
+    $hit = @((Read-HvmConfigFile $ConfigFile).Vms | Where-Object { $_.Name -eq $VMName })[0]
+    if ($hit) {
+        if ($hit.PreLaunchScript) { $settings.PreLaunchScript = "$($hit.PreLaunchScript)" }
+        if ($null -ne $hit.Gpu) { $settings.Gpu = [bool]$hit.Gpu }
+    }
+    $settings
+}
+function Write-HvmLog([string]$Message, [string]$Color = 'Cyan') {
+    Write-Information $Message -Tags $Color
+}
+
+# Runs reg.exe and returns $true if it succeeded (errors are not fatal by themselves)
+function Invoke-HvmReg {
+    $ErrorActionPreference = 'Continue'
+    & reg.exe @args 2>&1 | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+# Name, state and size of every VM: configured CPUs and RAM (startup memory), plus what only means something while it
+# runs: the live CPU usage (percent), the RAM the host has assigned to the VM (RamUsedBytes) and the RAM the guest
+# itself says it needs (RamDemandBytes: reported through the integration services, 0 when the VM does not report it)
+function Get-HvmVmList {
+    @(Get-VM | Sort-Object Name | ForEach-Object {
+        [pscustomobject]@{
+            Name           = $_.Name
+            State          = "$($_.State)"
+            Cpus           = [int]$_.ProcessorCount
+            RamBytes       = [long]$_.MemoryStartup
+            CpuUsage       = [int]$_.CPUUsage
+            RamUsedBytes   = [long]$_.MemoryAssigned
+            RamDemandBytes = [long]$_.MemoryDemand
+        }
+    })
+}
+
+function Test-HvmTcpPort([string]$Address, [int]$Port, [int]$TimeoutMs = 1000) {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        return ($tcp.ConnectAsync($Address, $Port).Wait($TimeoutMs) -and $tcp.Connected)
+    } catch { return $false } finally { $tcp.Close() }
+}
+
+# Refuses passwordless Remote Desktop when the VM can be reached from the network
+function Assert-HvmBlankPasswordSafe([string]$VMName) {
+    foreach ($nic in Get-VMNetworkAdapter -VMName $VMName) {
+        if (-not $nic.SwitchName) { continue }
+        $sw = Get-VMSwitch -Name $nic.SwitchName -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($sw -and "$($sw.SwitchType)" -eq 'External') {
+            throw ("Blank-password Remote Desktop was refused: '$VMName' is connected to the External switch " +
+                   "'$($sw.Name)', so it can be reached from your network. Connect it to the Default Switch " +
+                   "or an Internal switch, give the VM account a password, or turn AllowBlankPasswordRdp off.")
+        }
+    }
+}
+
+function Initialize-HvmGpuAdapter([string]$VMName) {
+    if (Get-VMGpuPartitionAdapter -VMName $VMName) { return }
+    Write-HvmLog "Adding a GPU partition adapter to '$VMName'..."
+    Add-VMGpuPartitionAdapter -VMName $VMName
+    Set-VMGpuPartitionAdapter -VMName $VMName `
+        -MinPartitionVRAM 80000000    -MaxPartitionVRAM 100000000    -OptimalPartitionVRAM 100000000 `
+        -MinPartitionEncode 80000000  -MaxPartitionEncode 100000000  -OptimalPartitionEncode 100000000 `
+        -MinPartitionDecode 80000000  -MaxPartitionDecode 100000000  -OptimalPartitionDecode 100000000 `
+        -MinPartitionCompute 80000000 -MaxPartitionCompute 100000000 -OptimalPartitionCompute 100000000
+    Set-VM -VMName $VMName -GuestControlledCacheTypes $true `
+        -LowMemoryMappedIoSpace 1GB -HighMemoryMappedIoSpace 32GB `
+        -AutomaticStopAction TurnOff -CheckpointType Disabled
+}
+
+# GPU pass-through switched off for a VM: take the GPU partition adapter away again (the VM must be off)
+function Remove-HvmGpuAdapter([string]$VMName) {
+    if (-not (Get-VMGpuPartitionAdapter -VMName $VMName)) { return }
+    Write-HvmLog "Removing the GPU partition adapter from '$VMName'..."
+    Remove-VMGpuPartitionAdapter -VMName $VMName
+}
+
+# Runs the VM's pre-launch script (.ps1, .bat or .cmd) before the VM boots. The script gets the VM name as its
+# first argument and runs elevated, like this app. If it fails or runs too long the start is cancelled.
+function Invoke-HvmPreLaunchScript([string]$VMName, [string]$Script, [int]$TimeoutSeconds = 300) {
+    if (-not $Script) { return }
+    if (-not (Test-Path -LiteralPath $Script -PathType Leaf)) { throw "The pre-launch script was not found: $Script" }
+    $ext = [IO.Path]::GetExtension($Script).ToLowerInvariant()
+    if ($ext -eq '.ps1') {
+        $exe = 'powershell.exe'
+        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$Script`"", "`"$VMName`"")
+    } elseif ($ext -in '.bat', '.cmd') {
+        $exe = 'cmd.exe'
+        $argList = @('/c', "`"`"$Script`" `"$VMName`"`"")
+    } else {
+        throw "Unsupported pre-launch script type '$ext' (use .ps1, .bat or .cmd)."
+    }
+    Write-HvmLog "Running pre-launch script: $Script"
+    $outFile = [IO.Path]::GetTempFileName(); $errFile = [IO.Path]::GetTempFileName()
+    try {
+        $p = Start-Process -FilePath $exe -ArgumentList $argList -WorkingDirectory (Split-Path -Parent $Script) `
+            -WindowStyle Hidden -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        # Windows PowerShell quirk: without touching the handle, ExitCode can come back empty after Start-Process -PassThru
+        [void]$p.Handle
+        if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $p.Kill() } catch { }
+            throw "The pre-launch script did not finish within $TimeoutSeconds seconds and was stopped; '$VMName' was not started."
+        }
+        if ($p.ExitCode -ne 0) {
+            $tail = (@(Get-Content -LiteralPath $errFile, $outFile -ErrorAction SilentlyContinue) | Where-Object { $_ } | Select-Object -Last 5) -join ' | '
+            throw "The pre-launch script failed (exit code $($p.ExitCode)); '$VMName' was not started.$(if ($tail) { " Output: $tail" })"
+        }
+    } finally {
+        Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    }
+    Write-HvmLog 'Pre-launch script finished.' 'Green'
+}
+
+function Get-HvmHostGpus([string]$GpuFilter) {
+    $gpus = Get-CimInstance Win32_PnPSignedDriver -Filter "DeviceClass='DISPLAY'" | Where-Object {
+        $_.DeviceName -notmatch 'Microsoft|Hyper-V|Remote|Basic Display'
+    }
+    if ($GpuFilter) { $gpus = $gpus | Where-Object { $_.DeviceName -like "*$GpuFilter*" } }
+    if (-not $gpus) { throw "No matching GPU found on the host (GPU filter '$GpuFilter')." }
+    @($gpus)
+}
+
+# The driver store folder each GPU is ACTUALLY using right now (never a leftover older package)
+function Get-HvmDriverStoreDirs($Gpus) {
+    $controllers = Get-CimInstance Win32_VideoController
+    $dirs = foreach ($g in $Gpus) {
+        $dir = $null
+        $vc = $controllers | Where-Object { $_.PNPDeviceID -eq $g.DeviceID } | Select-Object -First 1
+        foreach ($path in ("$($vc.InstalledDisplayDrivers)" -split ',')) {
+            if ($path -match '^(.:\\windows\\system32\\driverstore\\filerepository\\[^\\]+)\\') { $dir = $Matches[1]; break }
+        }
+        if (-not $dir -and $g.InfName) {
+            $active = (Get-ItemProperty "HKLM:\SYSTEM\DriverDatabase\DriverInfFiles\$($g.InfName)" -ErrorAction SilentlyContinue).Active
+            if ($active) { $dir = "$env:windir\System32\DriverStore\FileRepository\$active" }
+        }
+        if (-not $dir -or -not (Test-Path -LiteralPath $dir)) {
+            throw "Could not find the active driver folder for $($g.DeviceName)."
+        }
+        Write-HvmLog "  GPU: $($g.DeviceName)  (driver $($g.DriverVersion))" 'Gray'
+        Write-HvmLog "       using $(Split-Path $dir -Leaf)" 'Gray'
+        $dir
+    }
+    @($dirs | Sort-Object -Unique)
+}
+
+# Loose files outside the driver store (e.g. System32\nvapi64.dll). The slow scan result is cached in the
+# GpuCache section of config.json until the GPU driver changes.
+function Get-HvmLooseDriverFiles($Gpus, [string]$ConfigFile) {
+    $cacheKey = 'v2;' + (($Gpus | Sort-Object DeviceID | ForEach-Object { "$($_.DeviceID)|$($_.DriverVersion)|$($_.InfName)" }) -join ';')
+    $files = $null
+    $cache = if ($ConfigFile) { (Read-HvmConfigFile $ConfigFile).GpuCache }
+    if ($cache -and $cache.Key -eq $cacheKey -and $null -ne $cache.Files) {
+        $files = @($cache.Files)
+        if ($files | Where-Object { -not (Test-Path -LiteralPath $_) } | Select-Object -First 1) { $files = $null }
+    }
+    if ($null -ne $files) {
+        Write-HvmLog "Using cached file list ($($files.Count) extra files)." 'Green'
+        return $files
+    }
+
+    Write-HvmLog 'Driver changed or first run: scanning driver files (this can take a minute)...'
+    $ids = @($Gpus.DeviceID)
+    $files = Get-CimInstance Win32_PnPSignedDriverCIMDataFile |
+        Where-Object { $ids -contains $_.Antecedent.DeviceID } | ForEach-Object { $_.Dependent.Name }
+    $files = @($files | Where-Object { $_ -and $_ -notmatch '\\driverstore\\' } | Sort-Object -Unique)
+    if ($ConfigFile) {
+        try {
+            $entry = [ordered]@{ Key = $cacheKey; Created = (Get-Date).ToString('s'); Files = $files }
+            Update-HvmConfigFile $ConfigFile { param($data) $data.GpuCache = $entry }.GetNewClosure()
+            Write-HvmLog "Saved the file list to $ConfigFile" 'Gray'
+        } catch { Write-HvmLog "Could not save the file list: $($_.Exception.Message)" 'Yellow' }
+    }
+    return $files
+}
+# Finds (and if needed gives a drive letter to) the partition that contains Windows
+function Find-HvmWindowsDrive($Disk, [string]$Vhd) {
+    foreach ($p in Get-Partition -DiskNumber $Disk.Number | Where-Object { $_.Type -in 'Basic', 'IFS' }) {
+        if ("$($p.DriveLetter)" -notmatch '^[A-Za-z]$') {
+            $p | Add-PartitionAccessPath -AssignDriveLetter
+            $p = Get-Partition -DiskNumber $Disk.Number -PartitionNumber $p.PartitionNumber
+        }
+        if ("$($p.DriveLetter)" -match '^[A-Za-z]$' -and (Test-Path "$($p.DriveLetter):\Windows\System32\config\SYSTEM")) {
+            return "$($p.DriveLetter)"
+        }
+    }
+    throw "Could not find a Windows installation inside $Vhd."
+}
+
+function Copy-HvmDrivers([string]$Drive, $StoreDirs, $Files, [bool]$CleanOld) {
+    $hostStore = "${Drive}:\Windows\System32\HostDriverStore\FileRepository"
+    if ($CleanOld -and (Test-Path $hostStore)) {
+        Write-HvmLog 'Removing previously copied drivers...'
+        Remove-Item $hostStore -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $hostStore -Force | Out-Null
+
+    foreach ($srcDir in $StoreDirs) {
+        $leaf = Split-Path $srcDir -Leaf
+        Write-HvmLog "  [driver store] $leaf" 'Gray'
+        robocopy $srcDir "$hostStore\$leaf" /E /R:1 /W:1 /NJH /NJS /NFL /NDL /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "Copy failed for $srcDir (robocopy code $LASTEXITCODE)" }
+    }
+
+    $count = 0
+    foreach ($f in $Files) {
+        if (Test-Path -LiteralPath $f) {
+            $dest = $f -replace '^.:', "${Drive}:"
+            New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
+            Copy-Item -LiteralPath $f -Destination $dest -Force
+            $count++
+        }
+    }
+    Write-HvmLog "Copied $(@($StoreDirs).Count) driver package(s) and $count other file(s)." 'Green'
+}
+
+# Remote Desktop settings written into the offline VM registry
+function Set-HvmGuestSettings([string]$Drive, $Config) {
+    $rdp = $Config.ConnectMode -eq 'rdp'
+    Write-HvmLog "Applying Remote Desktop settings (60 fps: $($Config.Rdp60Fps), high audio: $($Config.RdpHighAudio), blank password: $($Config.AllowBlankPasswordRdp))..."
+
+    if (-not (Invoke-HvmReg load 'HKLM\GPUP_SYS' "${Drive}:\Windows\System32\config\SYSTEM")) {
+        throw "Could not open the VM's registry (SYSTEM hive)."
+    }
+    try {
+        $ErrorActionPreference = 'Continue'
+        $controlSets = & reg.exe query 'HKLM\GPUP_SYS' 2>$null | Where-Object { $_ -match '\\ControlSet\d{3}$' }
+        $ErrorActionPreference = 'Stop'
+        foreach ($cs in $controlSets) {
+            if ($rdp) {
+                if (-not (Invoke-HvmReg add "$cs\Control\Terminal Server" /v fDenyTSConnections /t REG_DWORD /d 0 /f)) {
+                    throw 'Could not enable Remote Desktop in the VM.'
+                }
+                $fwKey = "$cs\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
+                foreach ($rule in 'RemoteDesktop-UserMode-In-TCP', 'RemoteDesktop-UserMode-In-UDP') {
+                    $ErrorActionPreference = 'Continue'
+                    $line = & reg.exe query $fwKey /v $rule 2>$null | Where-Object { $_ -match 'REG_SZ' } | Select-Object -First 1
+                    $ErrorActionPreference = 'Stop'
+                    if ($line -match 'REG_SZ\s+(.+)$') {
+                        $val = $Matches[1].Trim()
+                        if ($val -match 'Active=FALSE') {
+                            Invoke-HvmReg add $fwKey /v $rule /t REG_SZ /d ($val -replace 'Active=FALSE', 'Active=TRUE') /f | Out-Null
+                        }
+                    }
+                }
+            }
+            $blank = if ($Config.AllowBlankPasswordRdp) { 0 } else { 1 }
+            if (-not (Invoke-HvmReg add "$cs\Control\Lsa" /v LimitBlankPasswordUse /t REG_DWORD /d $blank /f)) {
+                throw 'Could not change the blank password rule in the VM.'
+            }
+            $key = "$cs\Control\Terminal Server\WinStations"
+            if ($Config.Rdp60Fps) {
+                if (-not (Invoke-HvmReg add $key /v DWMFRAMEINTERVAL /t REG_DWORD /d 15 /f)) { throw "Could not set the frame rate in $key" }
+            } else {
+                Invoke-HvmReg delete $key /v DWMFRAMEINTERVAL /f | Out-Null
+            }
+        }
+    }
+    finally {
+        [gc]::Collect()
+        if (-not (Invoke-HvmReg unload 'HKLM\GPUP_SYS')) { Write-HvmLog "Warning: could not unload the VM's SYSTEM hive." 'Yellow' }
+    }
+
+    if (-not (Invoke-HvmReg load 'HKLM\GPUP_SW' "${Drive}:\Windows\System32\config\SOFTWARE")) {
+        throw "Could not open the VM's registry (SOFTWARE hive)."
+    }
+    try {
+        $key = 'HKLM\GPUP_SW\Policies\Microsoft\Windows NT\Terminal Services'
+        if ($Config.RdpHighAudio) {
+            if (-not (Invoke-HvmReg add $key /v AllowedAudioQualityMode /t REG_DWORD /d 2 /f)) { throw 'Could not set the audio quality.' }
+        } else {
+            Invoke-HvmReg delete $key /v AllowedAudioQualityMode /f | Out-Null
+        }
+    }
+    finally {
+        [gc]::Collect()
+        if (-not (Invoke-HvmReg unload 'HKLM\GPUP_SW')) { Write-HvmLog "Warning: could not unload the VM's SOFTWARE hive." 'Yellow' }
+    }
+    Write-HvmLog 'Remote Desktop settings applied.' 'Green'
+}
+
+# Mounts the VM disk, copies GPU drivers and applies guest settings, always unmounts
+function Install-HvmGuestDrivers([string]$VMName, $Config, $StoreDirs, $Files) {
+    $vhd = (Get-VMHardDiskDrive -VMName $VMName | Where-Object Path | Select-Object -First 1).Path
+    if (-not $vhd) { throw "VM '$VMName' has no virtual hard disk attached." }
+    Write-HvmLog "Mounting $vhd"
+    $disk = Mount-VHD -Path $vhd -Passthru | Get-Disk
+    try {
+        if ($disk.IsOffline)  { $disk | Set-Disk -IsOffline  $false }
+        if ($disk.IsReadOnly) { $disk | Set-Disk -IsReadOnly $false }
+        $drv = Find-HvmWindowsDrive $disk $vhd
+        Write-HvmLog "VM Windows partition mounted as ${drv}:"
+        if ($Config.EnableGpu) { Copy-HvmDrivers $drv $StoreDirs $Files $Config.CleanOldDrivers }
+        Set-HvmGuestSettings $drv $Config
+    }
+    finally {
+        Write-HvmLog 'Unmounting virtual disk...'
+        Dismount-VHD -Path $vhd
+    }
+}
+
+# Everything that has to happen while the VM is off
+function Initialize-HvmVmForGpu([string]$VMName, $Config) {
+    if ($Config.AllowBlankPasswordRdp) { Assert-HvmBlankPasswordSafe $VMName }
+    if ($Config.EnableGpu) {
+        if ($Config.SetupGpuAdapter) { Initialize-HvmGpuAdapter $VMName }
+        $gpus = Get-HvmHostGpus $Config.GpuFilter
+        $storeDirs = Get-HvmDriverStoreDirs $gpus
+        $files = Get-HvmLooseDriverFiles $gpus $Config.ConfigFile
+    } else {
+        Write-HvmLog "GPU pass-through is off for '$VMName'." 'Gray'
+        if ($Config.SetupGpuAdapter) { Remove-HvmGpuAdapter $VMName }
+        $storeDirs = @(); $files = @()
+    }
+    # the disk is still mounted when GPU is off: the Remote Desktop settings are applied inside the VM either way
+    Install-HvmGuestDrivers $VMName $Config $storeDirs $files
+}
+
+# Signs an .rdp file with a self-signed certificate this PC trusts so Remote Desktop skips
+# its security prompt. Returns $true if the file is signed.
+function Sign-HvmRdpFile([string]$Path) {
+    $subject = 'CN=GPU-P Launcher (local RDP signing)'
+    $cert = Get-ChildItem Cert:\LocalMachine\My |
+        Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date).AddDays(7) } |
+        Sort-Object NotAfter -Descending | Select-Object -First 1
+    if (-not $cert) {
+        Write-HvmLog 'Creating a local certificate to sign the Remote Desktop file (one time only)...' 'Gray'
+        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject `
+            -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy NonExportable `
+            -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(10)
+    }
+    foreach ($storeName in 'Root', 'TrustedPublisher') { Add-HvmCertToStore $storeName $cert }
+
+    $polKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+    if (-not (Test-Path $polKey)) { New-Item -Path $polKey -Force | Out-Null }
+    $current = "$((Get-ItemProperty -Path $polKey -ErrorAction SilentlyContinue).TrustedCertThumbprints)"
+    $list = @($current -split '[,;\s]+' | Where-Object { $_ })
+    if ($list -notcontains $cert.Thumbprint) {
+        New-ItemProperty -Path $polKey -Name TrustedCertThumbprints -PropertyType String -Force `
+            -Value ((@($list) + $cert.Thumbprint) -join ',') | Out-Null
+    }
+
+    $sha256 = [BitConverter]::ToString(
+        [Security.Cryptography.SHA256]::Create().ComputeHash($cert.RawData)) -replace '-', ''
+    $ErrorActionPreference = 'Continue'
+    foreach ($variant in @(@('/sha256', $sha256), @('/sha256', $cert.Thumbprint), @('/sha1', $cert.Thumbprint))) {
+        & rdpsign.exe $variant[0] $variant[1] $Path 2>&1 | Out-Null
+        if ((Get-Content -LiteralPath $Path -Raw) -match 'signature:s:') { return $true }
+    }
+    return $false
+}
+
+function Wait-HvmRdp([string]$VMName, [int]$WaitSeconds) {
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    Write-HvmLog "Waiting for '$VMName' to boot and accept Remote Desktop..."
+    while ((Get-Date) -lt $deadline) {
+        $ips = (Get-VMNetworkAdapter -VMName $VMName).IPAddresses |
+            Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' -and $_ -notmatch '^169\.254\.' }
+        foreach ($candidate in $ips) {
+            if (Test-HvmTcpPort $candidate 3389) { return $candidate }
+        }
+        Start-Sleep -Seconds 2
+    }
+    throw ("'$VMName' did not accept a Remote Desktop connection within $WaitSeconds seconds. " +
+           'Check that the VM has a network adapter connected to a switch, or use console mode.')
+}
+
+function Get-HvmRdpLines([string]$Ip, $Config) {
+    $b = { param($v) if ($v) { 1 } else { 0 } }
+    $lines = @(
+        "full address:s:$Ip"
+        "screen mode id:i:$(if ($Config.RdpFullscreen) { 2 } else { 1 })"
+        "use multimon:i:$(& $b $Config.RdpMultimon)"
+        'dynamic resolution:i:1'
+        'smart sizing:i:1'
+        'session bpp:i:32'
+        "allow font smoothing:i:$(& $b $Config.RdpFontSmoothing)"
+        'allow desktop composition:i:1'
+        "redirectclipboard:i:$(& $b $Config.RdpClipboard)"
+        "redirectprinters:i:$(& $b $Config.RdpPrinters)"
+        "drivestoredirect:s:$($Config.RdpDrives)"
+        'redirectcomports:i:0'
+        "redirectsmartcards:i:$(& $b $Config.RdpSmartcards)"
+        "redirectwebauthn:i:$(& $b $Config.RdpWebauthn)"
+        'audiomode:i:0'
+        'audioqualitymode:i:2'
+        "audiocapturemode:i:$(& $b $Config.RdpMicrophone)"
+        'connection type:i:6'
+        'networkautodetect:i:0'
+        'bandwidthautodetect:i:1'
+        'compression:i:0'
+        'displayconnectionbar:i:1'
+        'autoreconnection enabled:i:1'
+        'authentication level:i:0'
+        'prompt for credentials:i:0'
+    )
+    if ($Config.RdpUser) { $lines += "username:s:$($Config.RdpUser)" }
+    $lines
+}
+
+# Attaches to a running VM exactly like the .bat files: Remote Desktop, console or nothing
+function Connect-HvmVm([string]$VMName, $Config) {
+    if ($Config.ConnectMode -eq 'console') {
+        Start-Process vmconnect.exe -ArgumentList 'localhost', "`"$VMName`""
+    }
+    elseif ($Config.ConnectMode -eq 'rdp') {
+        $ip = Wait-HvmRdp $VMName $Config.RdpWaitSeconds
+        Write-HvmLog "VM is reachable at $ip"
+        $rdpFile = Join-Path $env:TEMP "GPU-VM-$VMName.rdp"
+        Get-HvmRdpLines $ip $Config | Set-Content -LiteralPath $rdpFile -Encoding Unicode
+        if ($Config.RdpSign) {
+            try {
+                if (Sign-HvmRdpFile $rdpFile) {
+                    Write-HvmLog 'Remote Desktop file signed, no security prompt.' 'Gray'
+                } else {
+                    Write-HvmLog 'Warning: could not sign the Remote Desktop file, Windows will show its security prompt.' 'Yellow'
+                }
+            } catch {
+                Write-HvmLog "Warning: signing failed ($($_.Exception.Message)), Windows will show its security prompt." 'Yellow'
+            }
+        }
+        Write-HvmLog 'Opening Remote Desktop...'
+        Start-Process mstsc.exe -ArgumentList "`"$rdpFile`""
+    }
+}
+
+# "On": prepare GPU + boot if the VM is off, then attach. Already running = just attach.
+function Start-HvmVm([string]$VMName, $Config) {
+    if (-not $Config) { $Config = Get-HvmConfig }
+    $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
+    if (-not $vm) { throw "No VM named '$VMName' was found. Existing VMs: $((Get-VM).Name -join ', ')" }
+
+    if ($vm.State -eq 'Running') {
+        Write-HvmLog "VM '$VMName' is already running, attaching." 'Yellow'
+    }
+    elseif ($vm.State -ne 'Off') {
+        throw "VM '$VMName' is in state '$($vm.State)'. Shut it down (or delete its saved state) and try again."
+    }
+    else {
+        # per-VM settings (Vms section of config.json, written by the Edit window): GPU switch and pre-launch script
+        $settings = Get-HvmVmSettings $VMName $Config.ConfigFile
+        $copy = [ordered]@{}                                   # work on a copy: the caller's config stays untouched
+        foreach ($k in $Config.Keys) { $copy[$k] = $Config[$k] }
+        $Config = $copy
+        $Config.EnableGpu = [bool]($Config.EnableGpu -and $settings.Gpu)
+        Invoke-HvmPreLaunchScript $VMName $settings.PreLaunchScript $Config.PreLaunchTimeoutSeconds
+        Initialize-HvmVmForGpu $VMName $Config
+        Write-HvmLog "Starting VM '$VMName'..."
+        Start-VM -Name $VMName
+        Write-HvmLog "VM '$VMName' started." 'Green'
+    }
+    Connect-HvmVm $VMName $Config
+    Write-HvmLog "Done: $VMName" 'Green'
+}
+
+# "Off": graceful guest shutdown
+function Stop-HvmVm([string]$VMName) {
+    $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
+    if (-not $vm) { throw "No VM named '$VMName' was found." }
+    if ($vm.State -eq 'Off') {
+        Write-HvmLog "VM '$VMName' is already off." 'Yellow'
+        return
+    }
+    Write-HvmLog "Shutting down '$VMName'..."
+    Stop-VM -Name $VMName -Confirm:$false
+    Write-HvmLog "VM '$VMName' is off." 'Green'
+}
