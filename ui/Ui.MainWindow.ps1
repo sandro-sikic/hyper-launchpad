@@ -30,7 +30,8 @@ public static class HvmDwm {
 }
 
 $script:Collapsed = @{}
-$script:Glyph = @{ Start = 0xE768; Connect = 0xE7F4; SSH = 0xE756; Stop = 0xE71A; Remove = 0xE74D; Edit = 0xE70F; Add = 0xE710; Down = 0xE70D; Right = 0xE76C; Settings = 0xE713 }
+$script:MManage = $false     # the "choose which VMs are shown" list is open (checkboxes instead of the VM cards)
+$script:Glyph = @{ Start = 0xE768; Connect = 0xE7F4; SSH = 0xE756; List = 0xE9D5; Check = 0xE73E; Stop = 0xE71A; Remove = 0xE74D; Edit = 0xE70F; Add = 0xE710; Down = 0xE70D; Right = 0xE76C; Settings = 0xE713 }
 
 # The scroll bars of a scrolling panel follow the theme (the native ones are white otherwise)
 function Set-MainScrollTheme($Panel) {
@@ -56,6 +57,14 @@ function Get-MainFont([string]$Family, [double]$Size, [string]$Style = 'Regular'
 }
 
 function ConvertTo-MainGlyph([int]$Code) { [string][char]$Code }
+
+# A checkbox: a small rounded square, amber with a check mark when on
+function New-MainCheck([bool]$On, [int]$X, [int]$Y) {
+    $T = $script:MT
+    $b = New-UiBtn '' $X $Y 22 22 $(if ($On) { $T.Accent } else { $T.Field }) $T.AccentFg 6 $true $script:MfBody $(if ($On) { $null } else { $T.Muted }) $T.Surface
+    if ($On) { $b.Icon = ConvertTo-MainGlyph $script:Glyph.Check; $b.IconFont = $script:MfIconSmall }
+    $b
+}
 
 # ---------- home window ----------
 
@@ -120,6 +129,13 @@ function Add-MainHeader([string]$Title, [int]$Count, [string]$Which, [ref]$Y) {
         $gear.Add_Click({ Show-MainSettings })
         $script:MTip.SetToolTip($gear, 'Settings')
         $script:MPanel.Controls.Add($gear)
+        # next to it: the checklist that turns on the "choose which VMs are shown" list
+        $list = if ($script:MManage) { New-UiBtn '' ($X + $W - 72) $Y.Value 34 30 $T.Accent $T.AccentFg $T.RadiusBtn $true $script:MfBody $null $T.Back }
+                else { New-UiBtn '' ($X + $W - 72) $Y.Value 34 30 $T.Back $T.Muted $T.RadiusBtn $true $script:MfBody $null $T.Back }
+        $list.Icon = ConvertTo-MainGlyph $script:Glyph.List; $list.IconFont = $script:MfIcon
+        $list.Add_Click({ $script:MManage = -not $script:MManage; Update-Ui -Force })
+        $script:MTip.SetToolTip($list, $(if ($script:MManage) { 'Done choosing which VMs are shown' } else { 'Choose which VMs are shown' }))
+        $script:MPanel.Controls.Add($list)
     }
     if ($Which -eq 'custom') {
         $c = New-UiBtn 'Create' ($X + $W - 92) ($Y.Value + 1) 92 28 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfBody $(if ($T.Outline) { $T.Border } else { $null }) $T.Back -Key 'create'
@@ -202,12 +218,33 @@ function Render($m) {
     $y = 10
     foreach ($g in @(@('Hyper-V', $m.HyperV, 'hv'), @('Custom', $m.Custom, 'custom'))) {
         $items = @($g[1])
+        $total = $items.Count
+        if ($g[2] -eq 'hv' -and -not $script:MManage) { $items = @($items | Where-Object { -not $_.Hidden }) }    # hidden VMs only show in the checklist
         if (-not (Add-MainHeader $g[0] $items.Count $g[2] ([ref]$y))) { continue }
         if (-not $items.Count) {
-            $script:MPanel.Controls.Add((New-UiLabel (Get-UiEmptyText $m $g[2]) ($X + 4) $y ($W - 8) 22 $script:MfSmall $T.Muted $T.Back))
+            $empty = if ($g[2] -eq 'hv' -and $total -gt 0) { 'All VMs are hidden. Use the checklist button to show them.' } else { Get-UiEmptyText $m $g[2] }
+            $script:MPanel.Controls.Add((New-UiLabel $empty ($X + 4) $y ($W - 8) 22 $script:MfSmall $T.Muted $T.Back))
             $y += 30
         }
         foreach ($it in $items) {
+            if ($g[2] -eq 'hv' -and $script:MManage) {          # checklist row: a checkbox, the name and the state
+                $c = New-Object HvmCard
+                $c.SetBounds($X, $y, $W, 44)
+                $c.BackColor = $T.Back; $c.Fill = $T.Surface; $c.BorderColor = $T.Border; $c.Radius = $T.RadiusCard
+                $tag = @{ Name = $it.Name; Shown = (-not $it.Hidden) }
+                $box = New-MainCheck (-not $it.Hidden) 12 11
+                $box.Tag = $tag
+                $box.Add_Click({ Set-UiVmHidden $this.Tag.Name $this.Tag.Shown; Update-Ui -Force })    # shown -> hide, hidden -> show
+                $c.Controls.Add($box)
+                $nameLabel = New-UiLabel $it.Name 46 11 ($W - 46 - 100) 22 $script:MfName $(if ($it.Hidden) { $T.Muted } else { $T.Text }) $T.Surface
+                $nameLabel.Tag = $tag; $nameLabel.Cursor = [System.Windows.Forms.Cursors]::Hand
+                $nameLabel.Add_Click({ Set-UiVmHidden $this.Tag.Name $this.Tag.Shown; Update-Ui -Force })
+                $c.Controls.Add($nameLabel)
+                $c.Controls.Add((New-UiLabel $(if ($it.Hidden) { 'Hidden' } else { $it.State }) ($W - 12 - 88) 11 88 22 $script:MfSmall $T.Muted $T.Surface 'MiddleRight'))
+                $script:MPanel.Controls.Add($c)
+                $y += 44 + 8
+                continue
+            }
             $c = New-Object HvmCard
             $c.SetBounds($X, $y, $W, $CardH)
             $c.BackColor = $T.Back; $c.Fill = $T.Surface; $c.BorderColor = $T.Border; $c.Radius = $T.RadiusCard

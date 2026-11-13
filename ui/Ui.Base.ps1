@@ -392,10 +392,12 @@ function Remove-UiCustom($Item) {
 
 function Get-UiModel {
     $hv = @(); $err = $null
+    # VMs the user hid (Hidden in their Vms entry of config.json); a VM without an entry, such as a new one, is shown
+    $hidden = @((Read-HvmConfigFile $script:UiConfig).Vms | Where-Object { $_.Hidden -eq $true } | ForEach-Object { "$($_.Name)" })
     try {
         $hv = @(Get-HvmVmList | ForEach-Object {
             [pscustomobject]@{
-                Kind = 'hv'; Name = $_.Name; State = $_.State; Detail = $_.State; Busy = $false; BusyOn = $false; BusySsh = $false; BusyOff = $false
+                Kind = 'hv'; Name = $_.Name; State = $_.State; Detail = $_.State; Hidden = ($hidden -contains $_.Name); Busy = $false; BusyOn = $false; BusySsh = $false; BusyOff = $false
                 Cpus = $_.Cpus; RamBytes = $_.RamBytes; CpuUsage = $_.CpuUsage; RamUsedBytes = $_.RamUsedBytes; RamDemandBytes = $_.RamDemandBytes
             }
         })
@@ -426,7 +428,7 @@ function Get-UiModel {
 }
 
 function Get-UiSignature($Model) {
-    ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)" }) -join ';') + '#' +
+    ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Hidden)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)" }) -join ';') + '#' +
     ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error
 }
 
@@ -531,7 +533,19 @@ function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [b
     $entry = [pscustomobject]@{ Name = $NewName; PreLaunchScript = $Script; Gpu = $Gpu; SshUser = $SshUser; SshPort = $SshPort; SshKeyFile = $SshKeyFile; SshForwardAgent = $SshForwardAgent }
     Update-HvmConfigFile $script:UiConfig {
         param($data)
+        $previous = @($data.Vms | Where-Object { $_.Name -eq $OldName })[0]      # a renamed VM stays hidden if it was hidden
+        if ($previous -and $previous.Hidden -eq $true) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $true }
         $data.Vms = @(@($data.Vms | Where-Object { $_.Name -ne $OldName -and $_.Name -ne $NewName }) + $entry)
+    }.GetNewClosure()
+}
+
+# Hides or shows a Hyper-V VM in the list (kept in its Vms entry; no entry = shown)
+function Set-UiVmHidden([string]$Name, [bool]$Hidden) {
+    Update-HvmConfigFile $script:UiConfig {
+        param($data)
+        $entry = @($data.Vms | Where-Object { $_.Name -eq $Name })[0]
+        if ($entry) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $Hidden -Force }
+        else { $data.Vms = @(@($data.Vms) + [pscustomobject]@{ Name = $Name; Hidden = $Hidden }) }
     }.GetNewClosure()
 }
 function Invoke-UiAction($Item, [string]$Key) {
