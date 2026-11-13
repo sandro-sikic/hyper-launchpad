@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Draws the Hyper-V Manager icon (three stacked purple windows) and writes assets\icon.ico.
+    Draws the Hyper-V Manager icon (three stacked windows in the theme's amber accent) and writes assets\icon.ico.
 .DESCRIPTION
     Only needed to change the icon; the finished assets\icon.ico is committed. The .ico holds PNG images at
     16, 24, 32, 48, 64, 128 and 256 pixels.
@@ -22,13 +22,13 @@ function RoundRect($x, $y, $w, $h, $r) {
 $master = New-Object System.Drawing.Bitmap 256, 256
 $g = [System.Drawing.Graphics]::FromImage($master)
 $g.SmoothingMode = 'AntiAlias'
-$bg = New-Object System.Drawing.Drawing2D.LinearGradientBrush (New-Object System.Drawing.RectangleF 8, 8, 240, 240), ([System.Drawing.ColorTranslator]::FromHtml('#8B5CF6')), ([System.Drawing.ColorTranslator]::FromHtml('#4C1D95')), 90
+$bg = New-Object System.Drawing.Drawing2D.LinearGradientBrush (New-Object System.Drawing.RectangleF 8, 8, 240, 240), ([System.Drawing.ColorTranslator]::FromHtml('#FAB544')), ([System.Drawing.ColorTranslator]::FromHtml('#D98A0C')), 90
 $g.FillPath($bg, (RoundRect 8 8 240 240 56))
-$g.FillPath((Brush '#C4B5FD'), (RoundRect 36 40 140 100 14))
-$g.FillPath((Brush '#A78BFA'), (RoundRect 62 78 140 100 14))
-$g.FillPath((Brush '#F5F3FF'), (RoundRect 88 116 132 100 14))
+$g.FillPath((Brush '#FFD98A'), (RoundRect 36 40 140 100 14))
+$g.FillPath((Brush '#FFE9BD'), (RoundRect 62 78 140 100 14))
+$g.FillPath((Brush '#FFF8EA'), (RoundRect 88 116 132 100 14))
 $points = [System.Drawing.PointF[]]@((New-Object System.Drawing.PointF(138, 142)), (New-Object System.Drawing.PointF(138, 192)), (New-Object System.Drawing.PointF(182, 167)))
-$g.FillPolygon((Brush '#6D28D9'), $points)
+$g.FillPolygon((Brush '#2A1C00'), $points)
 $g.Dispose()
 
 # one PNG per size
