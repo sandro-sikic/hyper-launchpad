@@ -68,6 +68,7 @@ if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 foreach ($f in $runtime) { if (Test-Path -LiteralPath (Join-Path $source $f)) { Copy-Item -LiteralPath (Join-Path $source $f) -Destination $InstallDir -Force } }
 Copy-Item -LiteralPath (Join-Path $source 'ui') -Destination (Join-Path $InstallDir 'ui') -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $source 'assets') -Destination (Join-Path $InstallDir 'assets') -Recurse -Force
 Protect-Folder $InstallDir
 
 # The settings: kept apart from the program, in a folder only administrators can write to
@@ -98,6 +99,7 @@ if (-not $NoShortcut) {
     $link.TargetPath = Join-Path $InstallDir 'Hyper-V Manager.bat'
     $link.WorkingDirectory = $InstallDir
     $link.Description = 'Hyper-V Manager'
+    $link.IconLocation = (Join-Path $InstallDir 'assets\icon.ico') + ',0'
     $link.Save()
     Write-Host "Shortcut: $(Join-Path $ShortcutDir 'Hyper-V Manager.lnk')"
 }

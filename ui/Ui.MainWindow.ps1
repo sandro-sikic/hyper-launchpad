@@ -1,4 +1,4 @@
-﻿# The Hyper-V Manager window: accordion with side cards (Hyper-V group and Custom group) and the edit / create dialog.
+# The Hyper-V Manager window: accordion with side cards (Hyper-V group and Custom group) and the edit / create dialog.
 # The look comes from a theme (colors, radii, font) passed to Start-MainWindow; all behaviour is in Ui.Base.ps1.
 #   - title bar is themed through DWM (dark/light, caption + border color, rounded window)
 #   - Segoe Fluent Icons (outline glyphs), Segoe UI Variable text
@@ -879,17 +879,11 @@ function Show-UiEditDialog($Item) {
 $script:MExiting = $false
 $script:MHintShown = $false
 
-# 32x32 app icon: an amber rounded square with a play triangle, drawn in the theme colors
-function New-MainAppIcon($T) {
-    $bmp = New-Object System.Drawing.Bitmap 32, 32
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = 'AntiAlias'
-    $path = [HvmGfx]::Round((New-Object System.Drawing.Rectangle(1, 1, 29, 29)), 8)
-    $g.FillPath((New-Object System.Drawing.SolidBrush($T.Accent)), $path)
-    $triangle = [System.Drawing.Point[]]@((New-Object System.Drawing.Point(12, 8)), (New-Object System.Drawing.Point(12, 24)), (New-Object System.Drawing.Point(25, 16)))
-    $g.FillPolygon((New-Object System.Drawing.SolidBrush($T.AccentFg)), $triangle)
-    $g.Dispose()
-    [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+# The app icon (assets\icon.ico, three stacked windows): the window gets the full icon, the tray the size it displays
+function Get-MainAppIcon([bool]$Small) {
+    $file = Join-Path $script:UiRoot 'assets\icon.ico'
+    if (-not (Test-Path -LiteralPath $file)) { return [System.Drawing.SystemIcons]::Application }
+    if ($Small) { New-Object System.Drawing.Icon $file, ([System.Windows.Forms.SystemInformation]::SmallIconSize) } else { New-Object System.Drawing.Icon $file }
 }
 
 # Brings the window back from the tray (or the taskbar) to the front
@@ -922,8 +916,7 @@ function Exit-MainWindow {
 }
 
 function Initialize-MainTray($Form, $T) {
-    $icon = New-MainAppIcon $T
-    $Form.Icon = $icon
+    $Form.Icon = Get-MainAppIcon $false
 
     $colors = New-Object HvmMenuColors
     $colors.Back = $T.Surface; $colors.Hover = $T.Surface2; $colors.Edge = $T.Border; $colors.Line = $T.Border
@@ -947,7 +940,7 @@ function Initialize-MainTray($Form, $T) {
     foreach ($item in $menu.Items) { $item.ForeColor = $T.Text }
 
     $tray = New-Object System.Windows.Forms.NotifyIcon
-    $tray.Icon = $icon
+    $tray.Icon = Get-MainAppIcon $true
     $tray.Text = 'Hyper-V Manager'
     $tray.ContextMenuStrip = $menu
     $tray.Add_MouseClick({ param($s, $e) if ($e.Button -eq 'Left') { Show-MainWindow } })
