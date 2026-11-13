@@ -202,9 +202,9 @@ function Render($m) {
             $c = New-Object HvmCard
             $c.SetBounds($X, $y, $W, $CardH)
             $c.BackColor = $T.Back; $c.Fill = $T.Surface; $c.BorderColor = $T.Border; $c.Radius = $T.RadiusCard
-            $place = switch ($it.State) { 'Running' { 'No signal' } default { $it.State } }     # Off / RDP / SSH show their own name
+            $place = switch ($it.State) { 'Running' { 'No signal' } default { $it.State } }     # Off / RDP/SSH show their own name
             $c.Controls.Add((New-MainThumb $it 12 12 112 72 $place))
-            $dotColor = if ($it.State -eq 'Running') { $T.Run } elseif ($it.State -in 'Off', 'RDP', 'SSH') { $T.Off } else { $T.Warn }
+            $dotColor = if ($it.State -eq 'Running') { $T.Run } elseif ($it.State -in 'Off', 'RDP', 'SSH', 'RDP/SSH') { $T.Off } else { $T.Warn }
             $dot = if ($it.Kind -eq 'hv') { [string][char]0x25CF } else { [string][char]0x25CB }
             $c.Controls.Add((New-UiLabel $dot 136 11 16 22 $script:MfDot $dotColor $T.Surface))
             $c.Controls.Add((New-UiLabel $it.Name 152 11 ($W - 152 - 12) 22 $script:MfName $T.Text $T.Surface))
@@ -575,24 +575,28 @@ function Show-UiEditDialog($Item) {
         $boxAddr = New-MainField $x ($y + 22) $w $(if ($rdp) { $rdp.Address } else { '' }); $d.Controls.Add($boxAddr); $y += 70
         & $caption 'User (optional)'
         $boxUser = New-MainField $x ($y + 22) $w $(if ($rdp) { $rdp.User } else { '' }); $d.Controls.Add($boxUser); $y += 70
-        $tSsh = New-MainToggle 'Connect with SSH instead of Remote Desktop' $x $y $w ($rdp -and $rdp.Protocol -eq 'ssh'); $d.Controls.Add($tSsh); $y += 44
         & $line; $y += 18
-        # the Remote Desktop options and the SSH options share the same area; the switch above decides which one shows
-        $tFull = New-MainToggle 'Full screen' $x $y $w $(if ($rdp) { [bool]$rdp.Fullscreen } else { $true }); $d.Controls.Add($tFull)
-        $tMulti = New-MainToggle 'Use all monitors' $x ($y + 36) $w $(if ($rdp) { [bool]$rdp.Multimon } else { $true }); $d.Controls.Add($tMulti)
-        $tClip = New-MainToggle 'Share clipboard' $x ($y + 72) $w $(if ($rdp) { [bool]$rdp.Clipboard } else { $true }); $d.Controls.Add($tClip)
+        $tFull = New-MainToggle 'Full screen' $x $y $w $(if ($rdp) { [bool]$rdp.Fullscreen } else { $true }); $d.Controls.Add($tFull); $y += 36
+        $tMulti = New-MainToggle 'Use all monitors' $x $y $w $(if ($rdp) { [bool]$rdp.Multimon } else { $true }); $d.Controls.Add($tMulti); $y += 36
+        $tClip = New-MainToggle 'Share clipboard' $x $y $w $(if ($rdp) { [bool]$rdp.Clipboard } else { $true }); $d.Controls.Add($tClip); $y += 44
+        & $line; $y += 18
         $sshBoxes = Add-MainSshFields $d $x $y $w $false '' $(if ($rdp) { [int]$rdp.Port } else { 0 }) $(if ($rdp) { $rdp.KeyFile } else { '' })
-        $rdpControls = @($tFull, $tMulti, $tClip)
-        $showProtocol = {
-            foreach ($c in $rdpControls) { $c.Visible = -not $tSsh.Checked }
-            foreach ($c in $sshBoxes.Controls) { $c.Visible = $tSsh.Checked }
-        }.GetNewClosure()
-        $tSsh.Add_CheckedChanged($showProtocol)
-        & $showProtocol
         $y += $sshBoxes.Height + 8
     }
 
-    $save = New-UiBtn $(if ($isNew) { 'Create' } else { 'Save' }) ($x + $w - 100) $y 100 38 $T.Accent $T.AccentFg $T.RadiusBtn $true $script:MfButton $null $T.Back
+    if (-not $isNew) {
+        # Delete lives here instead of on the card: only a saved custom connection can be deleted (VMs are managed by Hyper-V)
+        if (-not $isHv) {
+            $del = New-UiBtn 'Delete' $x $y 100 38 $T.Surface2 $T.Warn $T.RadiusBtn $true $script:MfButton $(if ($T.Outline) { $T.Border } else { $null }) $T.Back
+            $del.Add_Click({
+                if ([System.Windows.Forms.MessageBox]::Show($d, "Delete the connection '$($Item.Name)'?", $d.Text, 'YesNo', 'Question') -eq 'Yes') {
+                    $d.Tag = 'delete'; $d.DialogResult = 'OK'; $d.Close()
+                }
+            }.GetNewClosure())
+            $d.Controls.Add($del)
+        }
+    }
+    $save =New-UiBtn $(if ($isNew) { 'Create' } else { 'Save' }) ($x + $w - 100) $y 100 38 $T.Accent $T.AccentFg $T.RadiusBtn $true $script:MfButton $null $T.Back
     $save.Add_Click({ $d.DialogResult = 'OK'; $d.Close() }.GetNewClosure())
     $cancel = New-UiBtn 'Cancel' ($x + $w - 100 - 10 - 100) $y 100 38 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfButton $(if ($T.Outline) { $T.Border } else { $null }) $T.Back
     $cancel.Add_Click({ $d.DialogResult = 'Cancel'; $d.Close() }.GetNewClosure())
@@ -603,6 +607,7 @@ function Show-UiEditDialog($Item) {
     try {
         while ($true) {
             if ($d.ShowDialog($script:UiForm) -ne 'OK') { return $false }
+            if ($d.Tag -eq 'delete') { Remove-UiCustom $Item; return $true }
             $name = $boxName.Text.Trim()
             $problem = $null
             if (-not $name) { $problem = 'Enter a name.' }
@@ -626,12 +631,11 @@ function Show-UiEditDialog($Item) {
             if (-not $problem -and ($existing | Where-Object { $_.Name -eq $name -and ($isNew -or $_.Name -ne $Item.Name) })) { $problem = "A connection named '$name' already exists." }
             if (-not $problem -and $addr -notmatch '^[A-Za-z0-9._:\[\]-]+$') { $problem = 'Enter a host name or IP address (letters, digits, dots, dashes, colons).' }
             if (-not $problem -and $user -match '[\r\n]') { $problem = 'The user name must be one line.' }
-            $protocol = if ($tSsh.Checked) { 'ssh' } else { 'rdp' }
             $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
-            if (-not $problem -and $protocol -eq 'ssh') { $problem = Test-MainSshInput $user $sshPort $sshKey }
+            if (-not $problem) { $problem = Test-MainSshInput '' $sshPort $sshKey }      # the user is shared with Remote Desktop, which allows spaces; it is checked when SSH connects
             if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
             $entry = [pscustomobject]@{
-                Name = $name; Address = $addr; User = $user; Protocol = $protocol
+                Name = $name; Address = $addr; User = $user
                 Port = $(if ($sshPort) { [int]$sshPort } else { 0 }); KeyFile = $sshKey
                 Fullscreen = $tFull.Checked; Multimon = $tMulti.Checked; Clipboard = $tClip.Checked
             }

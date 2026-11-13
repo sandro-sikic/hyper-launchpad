@@ -1,7 +1,7 @@
 ﻿# Base of the Hyper-V Manager window: custom controls, data model, actions and the app loop (no layout in here).
 #
 # Model:   Hyper-V group  = VMs from Get-VM        -> buttons: Start/Connect (key 'on'), SSH ('ssh'), Stop (key 'off'), Edit
-#          Custom group   = saved RDP or SSH connections -> buttons: Connect ('connect'), Remove ('remove'), Edit
+#          Custom group   = saved connections (RDP + SSH) -> buttons: Connect ('connect' = RDP), SSH ('ssh'), Edit (Edit has Delete)
 #          Create button  = key 'create' (opens the "new connection" dialog)
 # Saved connections and per-VM settings live in config.json (see HyperVManager.Core.ps1).
 # Ui.MainWindow.ps1 defines `function Render($model)` and calls Start-UiApp.
@@ -402,11 +402,9 @@ function Get-UiModel {
     } catch { $err = $_.Exception.Message }
     foreach ($i in $hv) { $i.Busy = $script:UiJobs.ContainsKey("hv:$($i.Name)") }
     $cu = @(Get-UiCustom | ForEach-Object {
-        $protocol = if ("$($_.Protocol)" -eq 'ssh') { 'ssh' } else { 'rdp' }       # entries saved before SSH existed are RDP
-        $state = $protocol.ToUpper()
         [pscustomobject]@{
-            Kind = 'rdp'; Name = "$($_.Name)"; State = $state; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
-            Protocol = $protocol; Port = $(if ($_.Port) { [int]$_.Port } else { 0 }); KeyFile = "$($_.KeyFile)"
+            Kind = 'rdp'; Name = "$($_.Name)"; State = 'RDP/SSH'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
+            Port = $(if ($_.Port) { [int]$_.Port } else { 0 }); KeyFile = "$($_.KeyFile)"
             Fullscreen = if ($null -ne $_.Fullscreen) { [bool]$_.Fullscreen } else { $true }
             Multimon   = if ($null -ne $_.Multimon)   { [bool]$_.Multimon }   else { $true }
             Clipboard  = if ($null -ne $_.Clipboard)  { [bool]$_.Clipboard }  else { $true }
@@ -417,10 +415,10 @@ function Get-UiModel {
 
 function Get-UiSignature($Model) {
     ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Busy)" }) -join ';') + '#' +
-    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Protocol)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error
+    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error
 }
 
-# The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect + Remove + Edit
+# The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect (RDP) + SSH + Edit (Edit also holds Delete)
 function Get-UiRowActions($Item) {
     if ($Item.Kind -eq 'hv') {
         $first = if ($Item.State -eq 'Running') { 'Connect' } else { 'Start' }
@@ -434,7 +432,7 @@ function Get-UiRowActions($Item) {
     } else {
         @(
             @{ Key = 'connect'; Text = 'Connect'; Enabled = $true },
-            @{ Key = 'remove';  Text = 'Remove';  Enabled = $true },
+            @{ Key = 'ssh';     Text = 'SSH';     Enabled = $true },
             @{ Key = 'edit';    Text = 'Edit';    Enabled = $true }
         )
     }
@@ -485,8 +483,12 @@ function Show-UiError([string]$Message) {
     }
 }
 
+function Connect-UiCustomSsh($Item) {
+    if ("$($Item.User)" -match '[\s"@]') { throw "The user name '$($Item.User)' cannot be used for SSH (no spaces, quotes or @). Edit the connection." }
+    Connect-HvmSsh $Item.Address $Item.User $Item.Port $Item.KeyFile
+}
+
 function Connect-UiCustom($Item) {
-    if ($Item.Protocol -eq 'ssh') { Connect-HvmSsh $Item.Address $Item.User $Item.Port $Item.KeyFile; return }
     $cfg = Get-HvmDefaultConfig
     $cfg.RdpUser = "$($Item.User)"
     $cfg.RdpFullscreen = [bool]$Item.Fullscreen; $cfg.RdpMultimon = [bool]$Item.Multimon; $cfg.RdpClipboard = [bool]$Item.Clipboard
@@ -514,14 +516,9 @@ function Invoke-UiAction($Item, [string]$Key) {
     try {
         switch ($Key) {
             'on'      { Start-UiJob $Item 'On' }
-            'ssh'     { Start-UiJob $Item 'Ssh' }
+            'ssh'     { if ($Item.Kind -eq 'hv') { Start-UiJob $Item 'Ssh' } else { Connect-UiCustomSsh $Item } }
             'off'     { Start-UiJob $Item 'Off' }
             'connect' { Connect-UiCustom $Item }
-            'remove'  {
-                if ([System.Windows.Forms.MessageBox]::Show("Remove the connection '$($Item.Name)'?", 'Hyper-V Manager', 'YesNo', 'Question') -eq 'Yes') {
-                    Remove-UiCustom $Item
-                }
-            }
             'create'  { [void](Show-UiEditDialog $null) }
             'edit'    { [void](Show-UiEditDialog $Item) }
         }
