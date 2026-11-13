@@ -1,9 +1,10 @@
 # Hyper-V manager GUI: a small window with two groups.
-#   Hyper-V group: every VM with a live screen preview, Start/Connect, Stop and Edit.
+#   Hyper-V group: every VM with a live screen preview, Start/Connect, SSH, Stop and Edit.
 #                  Start = run the VM's pre-launch script, prepare GPU acceleration (GPU-P adapter, host driver copy,
 #                  Remote Desktop tweaks) if the VM is off, start it, then attach (Remote Desktop).
+#                  SSH = the same start, then a terminal with ssh instead of Remote Desktop.
 #                  Running = Connect only. Stop = graceful shutdown.
-#   Custom group:  saved Remote Desktop connections (Connect, Remove, Edit) and a Create button.
+#   Custom group:  saved Remote Desktop or SSH connections (Connect, Remove, Edit) and a Create button.
 #   Edit:          rename; per Hyper-V VM a pre-launch script and a GPU pass-through switch; per connection its details.
 # System tray: the close button only hides the window. Click the tray icon (or start the app again) to bring it back;
 # right-click the icon and choose Quit to exit.

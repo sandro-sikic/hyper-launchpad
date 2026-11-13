@@ -27,7 +27,7 @@ public static class HvmDwm {
 }
 
 $script:Collapsed = @{}
-$script:Glyph = @{ Start = 0xE768; Connect = 0xE7F4; Stop = 0xE71A; Remove = 0xE74D; Edit = 0xE70F; Add = 0xE710; Down = 0xE70D; Right = 0xE76C; Settings = 0xE713 }
+$script:Glyph = @{ Start = 0xE768; Connect = 0xE7F4; SSH = 0xE756; Stop = 0xE71A; Remove = 0xE74D; Edit = 0xE70F; Add = 0xE710; Down = 0xE70D; Right = 0xE76C; Settings = 0xE713 }
 
 function Get-MainBgr($C) { [int]($C.R + ($C.G * 256) + ($C.B * 65536)) }
 
@@ -115,7 +115,7 @@ function Add-MainHeader([string]$Title, [int]$Count, [string]$Which, [ref]$Y) {
     if ($Which -eq 'custom') {
         $c = New-UiBtn 'Create' ($X + $W - 92) ($Y.Value + 1) 92 28 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfBody $(if ($T.Outline) { $T.Border } else { $null }) $T.Back -Key 'create'
         $c.Icon = ConvertTo-MainGlyph $script:Glyph.Add; $c.IconFont = $script:MfIconSmall; $c.IconGap = 7
-        $script:MTip.SetToolTip($c, 'Create a custom RDP connection')
+        $script:MTip.SetToolTip($c, 'Create a custom RDP or SSH connection')
         $script:MPanel.Controls.Add($c)
     }
     $Y.Value += 36
@@ -202,9 +202,9 @@ function Render($m) {
             $c = New-Object HvmCard
             $c.SetBounds($X, $y, $W, $CardH)
             $c.BackColor = $T.Back; $c.Fill = $T.Surface; $c.BorderColor = $T.Border; $c.Radius = $T.RadiusCard
-            $place = switch ($it.State) { 'Running' { 'No signal' } 'Off' { 'Off' } 'RDP' { 'RDP' } default { $it.State } }
+            $place = switch ($it.State) { 'Running' { 'No signal' } default { $it.State } }     # Off / RDP / SSH show their own name
             $c.Controls.Add((New-MainThumb $it 12 12 112 72 $place))
-            $dotColor = if ($it.State -eq 'Running') { $T.Run } elseif ($it.State -in 'Off', 'RDP') { $T.Off } else { $T.Warn }
+            $dotColor = if ($it.State -eq 'Running') { $T.Run } elseif ($it.State -in 'Off', 'RDP', 'SSH') { $T.Off } else { $T.Warn }
             $dot = if ($it.Kind -eq 'hv') { [string][char]0x25CF } else { [string][char]0x25CB }
             $c.Controls.Add((New-UiLabel $dot 136 11 16 22 $script:MfDot $dotColor $T.Surface))
             $c.Controls.Add((New-UiLabel $it.Name 152 11 ($W - 152 - 12) 22 $script:MfName $T.Text $T.Surface))
@@ -214,10 +214,10 @@ function Render($m) {
                 $c.Controls.Add((New-UiLabel $it.Detail 152 33 ($W - 152 - 12) 18 $script:MfSmall $T.Muted $T.Surface))
             }
             $a = @(Get-UiRowActions $it)
-            $bx = 136; $gap = 6; $bw = [int](($W - 12 - $bx - 2 * $gap) / 3)
-            $c.Controls.Add((New-MainIcon $a[0] $it $bx 58 $bw 26 $true))
-            $c.Controls.Add((New-MainIcon $a[1] $it ($bx + $bw + $gap) 58 $bw 26 $false))
-            $c.Controls.Add((New-MainIcon $a[2] $it ($bx + 2 * ($bw + $gap)) 58 $bw 26 $false))
+            $bx = 136; $gap = 6; $bw = [int](($W - 12 - $bx - ($a.Count - 1) * $gap) / $a.Count)
+            for ($i = 0; $i -lt $a.Count; $i++) {
+                $c.Controls.Add((New-MainIcon $a[$i] $it ($bx + $i * ($bw + $gap)) 58 $bw 26 ($i -eq 0)))
+            }
             $script:MPanel.Controls.Add($c)
             $y += $CardH + 8
         }
@@ -244,8 +244,13 @@ $script:MSettingGroups = @(
     ) },
     @{ Title = 'Starting a VM'; Items = @(
         @{ Key = 'PreLaunchTimeoutSeconds'; Type = 'number'; Min = 5; Max = 3600; Label = 'Pre-launch script time limit (seconds)'; Desc = 'A pre-launch script that runs longer than this is stopped and the VM is not started.' },
-        @{ Key = 'ConnectMode'; Type = 'choice'; Label = 'After the VM has started'; Desc = 'RDP opens Remote Desktop, Console opens the Hyper-V console window, Nothing only starts the VM.'; Options = @(@('rdp', 'RDP'), @('console', 'Console'), @('none', 'Nothing')) },
-        @{ Key = 'RdpWaitSeconds'; Type = 'number'; Min = 10; Max = 1800; Label = 'Wait for the VM to boot (seconds)'; Desc = 'How long to wait for Remote Desktop to answer before giving up.' }
+        @{ Key = 'ConnectMode'; Type = 'choice'; Label = 'After the VM has started'; Desc = 'RDP opens Remote Desktop, SSH opens a terminal, Console opens the Hyper-V console window, Nothing only starts the VM.'; Options = @(@('rdp', 'RDP'), @('ssh', 'SSH'), @('console', 'Console'), @('none', 'Nothing')) },
+        @{ Key = 'RdpWaitSeconds'; Type = 'number'; Min = 10; Max = 1800; Label = 'Wait for the VM to boot (seconds)'; Desc = 'How long to wait for Remote Desktop or SSH to answer before giving up.' }
+    ) },
+    @{ Title = 'SSH'; Items = @(
+        @{ Key = 'SshUser'; Type = 'text'; Label = 'User name'; Desc = 'Default SSH user. Leave empty to let ssh use your Windows user name. A VM can have its own (Edit).' },
+        @{ Key = 'SshPort'; Type = 'number'; Min = 1; Max = 65535; Label = 'Port'; Desc = 'Default SSH port, normally 22.' },
+        @{ Key = 'SshKeyFile'; Type = 'text'; Label = 'Private key file'; Desc = 'Optional key passed to ssh -i. Leave empty to use your default keys or ssh-agent.' }
     ) },
     @{ Title = 'Remote Desktop'; Items = @(
         @{ Key = 'RdpUser'; Type = 'text'; Label = 'User name'; Desc = 'Pre-filled user name. Leave empty to be asked each time.' },
@@ -472,6 +477,53 @@ function New-MainToggle([string]$Text, [int]$X, [int]$Y, [int]$W, [bool]$Checked
     $tg.Checked = $Checked
     $tg
 }
+# The SSH inputs of the edit dialog: a port field (next to a user field when -WithUser) and the key file with a
+# Browse button. Returns the boxes plus every control added (so the caller can show / hide them) and the height used.
+function Add-MainSshFields($Dialog, [int]$X, [int]$Y, [int]$W, [bool]$WithUser, [string]$User, [int]$Port, [string]$KeyFile) {
+    $T = $script:MT
+    $controls = @()
+    $outline = if ($T.Outline) { $T.Border } else { $null }
+    $caption = {
+        param($text, $cx, $cy, $cw)
+        $label = if ($T.HeaderCaps) { $text.ToUpper() } else { $text }
+        New-UiLabel $label $cx $cy $cw 18 $(if ($T.HeaderCaps) { $script:MfCaps } else { $script:MfLabel }) $T.Muted $T.Back
+    }
+    $portW = if ($WithUser) { 92 } else { 120 }
+    $boxUser = $null
+    if ($WithUser) {
+        $controls += & $caption 'SSH user (optional)' $X $Y ($W - $portW - 8)
+        $boxUser = New-MainField $X ($Y + 22) ($W - $portW - 8) $User
+        $controls += $boxUser
+    }
+    $portX = if ($WithUser) { $X + $W - $portW } else { $X }
+    $controls += & $caption 'SSH port' $portX $Y $portW
+    $boxPort = New-MainField $portX ($Y + 22) $portW $(if ($Port -gt 0) { "$Port" } else { '' })
+    $controls += $boxPort
+    $Y += 70
+    $controls += & $caption 'SSH key file (optional)' $X $Y $W
+    $boxKey = New-MainField $X ($Y + 22) ($W - 92) $KeyFile
+    $controls += $boxKey
+    $browse = New-UiBtn 'Browse' ($X + $W - 84) ($Y + 22) 84 36 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfBody $outline $T.Back
+    $browse.Add_Click({
+        $ofd = New-Object System.Windows.Forms.OpenFileDialog
+        $ofd.Filter = 'All files (*.*)|*.*'
+        $sshDir = Join-Path $env:USERPROFILE '.ssh'
+        if (Test-Path -LiteralPath $sshDir) { $ofd.InitialDirectory = $sshDir }
+        if ($ofd.ShowDialog() -eq 'OK') { $boxKey.Text = $ofd.FileName }
+    }.GetNewClosure())
+    $controls += $browse
+    foreach ($c in $controls) { $Dialog.Controls.Add($c) }
+    [pscustomobject]@{ User = $boxUser; Port = $boxPort; Key = $boxKey; Controls = $controls; Height = 140 }
+}
+
+# Checks the SSH inputs of the edit dialog; returns the problem as text, or $null when they are fine
+function Test-MainSshInput([string]$User, [string]$PortText, [string]$KeyFile) {
+    if ($User -match '[\s"@]') { return 'The SSH user cannot contain spaces, quotes or @.' }
+    if ($PortText -and ($PortText -notmatch '^\d{1,5}$' -or [int]$PortText -lt 1 -or [int]$PortText -gt 65535)) { return 'The SSH port must be a number from 1 to 65535.' }
+    if ($KeyFile -and -not (Test-Path -LiteralPath $KeyFile -PathType Leaf)) { return "The SSH key file was not found:`n$KeyFile" }
+    $null
+}
+
 function Show-UiEditDialog($Item) {
     $T = $script:MT
     $isHv = $Item -and $Item.Kind -eq 'hv'
@@ -479,7 +531,7 @@ function Show-UiEditDialog($Item) {
     $x = 22; $w = 336
 
     $d = New-Object System.Windows.Forms.Form
-    $d.Text = if ($isNew) { 'New RDP connection' } else { "Edit $($Item.Name)" }
+    $d.Text = if ($isNew) { 'New connection' } else { "Edit $($Item.Name)" }
     $d.FormBorderStyle = 'FixedDialog'; $d.MaximizeBox = $false; $d.MinimizeBox = $false; $d.ShowInTaskbar = $false
     $d.StartPosition = 'CenterParent'; $d.BackColor = $T.Back; $d.ForeColor = $T.Text; $d.Font = $script:MfBody
     Set-MainChrome $d
@@ -513,16 +565,31 @@ function Show-UiEditDialog($Item) {
         $tGpu = New-MainToggle 'Enable GPU pass-through' $x $y $w $s.Gpu; $d.Controls.Add($tGpu)
         $d.Controls.Add((New-UiLabel 'On: adds a GPU partition and copies the host GPU drivers into the VM before each start. Off: removes the partition and leaves the drivers alone.' ($x + 46) ($y + 30) ($w - 46) 52 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
         $y += 98
+        & $line; $y += 18
+        $sshBoxes = Add-MainSshFields $d $x $y $w $true $s.SshUser $s.SshPort $s.SshKeyFile
+        $d.Controls.Add((New-UiLabel 'Used by the SSH button. Empty fields fall back to the SSH settings in Settings.' $x ($y + 134) $w 36 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
+        $y += $sshBoxes.Height + 44
     } else {
         $rdp = if ($isNew) { $null } else { $Item }
         & $caption 'Address (host name or IP)'
         $boxAddr = New-MainField $x ($y + 22) $w $(if ($rdp) { $rdp.Address } else { '' }); $d.Controls.Add($boxAddr); $y += 70
         & $caption 'User (optional)'
         $boxUser = New-MainField $x ($y + 22) $w $(if ($rdp) { $rdp.User } else { '' }); $d.Controls.Add($boxUser); $y += 70
+        $tSsh = New-MainToggle 'Connect with SSH instead of Remote Desktop' $x $y $w ($rdp -and $rdp.Protocol -eq 'ssh'); $d.Controls.Add($tSsh); $y += 44
         & $line; $y += 18
-        $tFull = New-MainToggle 'Full screen' $x $y $w $(if ($rdp) { [bool]$rdp.Fullscreen } else { $true }); $d.Controls.Add($tFull); $y += 36
-        $tMulti = New-MainToggle 'Use all monitors' $x $y $w $(if ($rdp) { [bool]$rdp.Multimon } else { $true }); $d.Controls.Add($tMulti); $y += 36
-        $tClip = New-MainToggle 'Share clipboard' $x $y $w $(if ($rdp) { [bool]$rdp.Clipboard } else { $true }); $d.Controls.Add($tClip); $y += 44
+        # the Remote Desktop options and the SSH options share the same area; the switch above decides which one shows
+        $tFull = New-MainToggle 'Full screen' $x $y $w $(if ($rdp) { [bool]$rdp.Fullscreen } else { $true }); $d.Controls.Add($tFull)
+        $tMulti = New-MainToggle 'Use all monitors' $x ($y + 36) $w $(if ($rdp) { [bool]$rdp.Multimon } else { $true }); $d.Controls.Add($tMulti)
+        $tClip = New-MainToggle 'Share clipboard' $x ($y + 72) $w $(if ($rdp) { [bool]$rdp.Clipboard } else { $true }); $d.Controls.Add($tClip)
+        $sshBoxes = Add-MainSshFields $d $x $y $w $false '' $(if ($rdp) { [int]$rdp.Port } else { 0 }) $(if ($rdp) { $rdp.KeyFile } else { '' })
+        $rdpControls = @($tFull, $tMulti, $tClip)
+        $showProtocol = {
+            foreach ($c in $rdpControls) { $c.Visible = -not $tSsh.Checked }
+            foreach ($c in $sshBoxes.Controls) { $c.Visible = $tSsh.Checked }
+        }.GetNewClosure()
+        $tSsh.Add_CheckedChanged($showProtocol)
+        & $showProtocol
+        $y += $sshBoxes.Height + 8
     }
 
     $save = New-UiBtn $(if ($isNew) { 'Create' } else { 'Save' }) ($x + $w - 100) $y 100 38 $T.Accent $T.AccentFg $T.RadiusBtn $true $script:MfButton $null $T.Back
@@ -544,12 +611,14 @@ function Show-UiEditDialog($Item) {
                 $scriptPath = $boxScript.Text.Trim()
                 if (-not $problem -and $name -ne $Item.Name -and (Get-VM -Name $name -ErrorAction SilentlyContinue)) { $problem = "A VM named '$name' already exists." }
                 if (-not $problem -and $scriptPath -and -not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { $problem = "The pre-launch script was not found:`n$scriptPath" }
+                $sshUser = $sshBoxes.User.Text.Trim(); $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
+                if (-not $problem) { $problem = Test-MainSshInput $sshUser $sshPort $sshKey }
                 if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
                 if ($name -ne $Item.Name) {
                     try { Rename-VM -Name $Item.Name -NewName $name -ErrorAction Stop }
                     catch { [void][System.Windows.Forms.MessageBox]::Show($d, "Could not rename the VM:`n$($_.Exception.Message)", $d.Text, 'OK', 'Error'); continue }
                 }
-                Set-UiVmSetting $Item.Name $name $scriptPath $tGpu.Checked
+                Set-UiVmSetting $Item.Name $name $scriptPath $tGpu.Checked $sshUser $(if ($sshPort) { [int]$sshPort } else { 0 }) $sshKey
                 return $true
             }
             $addr = $boxAddr.Text.Trim(); $user = $boxUser.Text.Trim()
@@ -557,8 +626,15 @@ function Show-UiEditDialog($Item) {
             if (-not $problem -and ($existing | Where-Object { $_.Name -eq $name -and ($isNew -or $_.Name -ne $Item.Name) })) { $problem = "A connection named '$name' already exists." }
             if (-not $problem -and $addr -notmatch '^[A-Za-z0-9._:\[\]-]+$') { $problem = 'Enter a host name or IP address (letters, digits, dots, dashes, colons).' }
             if (-not $problem -and $user -match '[\r\n]') { $problem = 'The user name must be one line.' }
+            $protocol = if ($tSsh.Checked) { 'ssh' } else { 'rdp' }
+            $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
+            if (-not $problem -and $protocol -eq 'ssh') { $problem = Test-MainSshInput $user $sshPort $sshKey }
             if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
-            $entry = [pscustomobject]@{ Name = $name; Address = $addr; User = $user; Fullscreen = $tFull.Checked; Multimon = $tMulti.Checked; Clipboard = $tClip.Checked }
+            $entry = [pscustomobject]@{
+                Name = $name; Address = $addr; User = $user; Protocol = $protocol
+                Port = $(if ($sshPort) { [int]$sshPort } else { 0 }); KeyFile = $sshKey
+                Fullscreen = $tFull.Checked; Multimon = $tMulti.Checked; Clipboard = $tClip.Checked
+            }
             if ($isNew) { Save-UiCustom (@($existing) + $entry) }
             else { Save-UiCustom @($existing | ForEach-Object { if ($_.Name -eq $Item.Name) { $entry } else { $_ } }) }
             return $true

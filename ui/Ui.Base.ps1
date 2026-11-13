@@ -1,8 +1,8 @@
 ﻿# Base of the Hyper-V Manager window: custom controls, data model, actions and the app loop (no layout in here).
 #
-# Model:   Hyper-V group  = VMs from Get-VM        -> buttons: Start/Connect (key 'on'), Stop (key 'off'), Edit
-#          Custom group   = saved RDP connections  -> buttons: Connect ('connect'), Remove ('remove'), Edit
-#          Create button  = key 'create' (opens the "new RDP connection" dialog)
+# Model:   Hyper-V group  = VMs from Get-VM        -> buttons: Start/Connect (key 'on'), SSH ('ssh'), Stop (key 'off'), Edit
+#          Custom group   = saved RDP or SSH connections -> buttons: Connect ('connect'), Remove ('remove'), Edit
+#          Create button  = key 'create' (opens the "new connection" dialog)
 # Saved connections and per-VM settings live in config.json (see HyperVManager.Core.ps1).
 # Ui.MainWindow.ps1 defines `function Render($model)` and calls Start-UiApp.
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -402,8 +402,11 @@ function Get-UiModel {
     } catch { $err = $_.Exception.Message }
     foreach ($i in $hv) { $i.Busy = $script:UiJobs.ContainsKey("hv:$($i.Name)") }
     $cu = @(Get-UiCustom | ForEach-Object {
+        $protocol = if ("$($_.Protocol)" -eq 'ssh') { 'ssh' } else { 'rdp' }       # entries saved before SSH existed are RDP
+        $state = $protocol.ToUpper()
         [pscustomobject]@{
-            Kind = 'rdp'; Name = "$($_.Name)"; State = 'RDP'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
+            Kind = 'rdp'; Name = "$($_.Name)"; State = $state; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
+            Protocol = $protocol; Port = $(if ($_.Port) { [int]$_.Port } else { 0 }); KeyFile = "$($_.KeyFile)"
             Fullscreen = if ($null -ne $_.Fullscreen) { [bool]$_.Fullscreen } else { $true }
             Multimon   = if ($null -ne $_.Multimon)   { [bool]$_.Multimon }   else { $true }
             Clipboard  = if ($null -ne $_.Clipboard)  { [bool]$_.Clipboard }  else { $true }
@@ -414,15 +417,17 @@ function Get-UiModel {
 
 function Get-UiSignature($Model) {
     ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Busy)" }) -join ';') + '#' +
-    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)" }) -join ';') + '#' + $Model.Error
+    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Protocol)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error
 }
 
-# The two buttons of a row: Hyper-V = Start/Connect + Stop, Custom = Connect + Remove
+# The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect + Remove + Edit
 function Get-UiRowActions($Item) {
     if ($Item.Kind -eq 'hv') {
         $first = if ($Item.State -eq 'Running') { 'Connect' } else { 'Start' }
+        $usable = (-not $Item.Busy -and $Item.State -in 'Off', 'Running')
         @(
-            @{ Key = 'on';  Text = $first; Enabled = (-not $Item.Busy -and $Item.State -in 'Off', 'Running') },
+            @{ Key = 'on';  Text = $first; Enabled = $usable },
+            @{ Key = 'ssh'; Text = 'SSH';  Enabled = $usable },
             @{ Key = 'off'; Text = 'Stop'; Enabled = (-not $Item.Busy -and $Item.State -ne 'Off') },
             @{ Key = 'edit'; Text = 'Edit'; Enabled = (-not $Item.Busy) }
         )
@@ -445,7 +450,9 @@ function Start-UiJob($Item, [string]$Action) {
         . (Join-Path $root 'HyperVManager.Platform.ps1')
         . (Join-Path $root 'HyperVManager.Core.ps1')
         # settings, per-VM settings (pre-launch script, GPU switch) and the driver cache all come from config.json
-        if ($action -eq 'On') { Start-HvmVm $name (Get-HvmConfig $configFile) } else { Stop-HvmVm $name }
+        if ($action -eq 'On') { Start-HvmVm $name (Get-HvmConfig $configFile) }
+        elseif ($action -eq 'Ssh') { Start-HvmVm $name (Get-HvmConfig $configFile) 'ssh' }    # same start, but attach over SSH
+        else { Stop-HvmVm $name }
     }
 }
 function Update-UiJobs {
@@ -471,6 +478,7 @@ function Show-UiError([string]$Message) {
 }
 
 function Connect-UiCustom($Item) {
+    if ($Item.Protocol -eq 'ssh') { Connect-HvmSsh $Item.Address $Item.User $Item.Port $Item.KeyFile; return }
     $cfg = Get-HvmDefaultConfig
     $cfg.RdpUser = "$($Item.User)"
     $cfg.RdpFullscreen = [bool]$Item.Fullscreen; $cfg.RdpMultimon = [bool]$Item.Multimon; $cfg.RdpClipboard = [bool]$Item.Clipboard
@@ -487,8 +495,8 @@ function Connect-UiCustom($Item) {
 function Get-UiVmSetting([string]$Name) { Get-HvmVmSettings $Name $script:UiConfig }
 
 # Saves the settings under the (possibly new) name and drops the entry of the old name
-function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [bool]$Gpu) {
-    $entry = [pscustomobject]@{ Name = $NewName; PreLaunchScript = $Script; Gpu = $Gpu }
+function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [bool]$Gpu, [string]$SshUser = '', [int]$SshPort = 0, [string]$SshKeyFile = '') {
+    $entry = [pscustomobject]@{ Name = $NewName; PreLaunchScript = $Script; Gpu = $Gpu; SshUser = $SshUser; SshPort = $SshPort; SshKeyFile = $SshKeyFile }
     Update-HvmConfigFile $script:UiConfig {
         param($data)
         $data.Vms = @(@($data.Vms | Where-Object { $_.Name -ne $OldName -and $_.Name -ne $NewName }) + $entry)
@@ -498,6 +506,7 @@ function Invoke-UiAction($Item, [string]$Key) {
     try {
         switch ($Key) {
             'on'      { Start-UiJob $Item 'On' }
+            'ssh'     { Start-UiJob $Item 'Ssh' }
             'off'     { Start-UiJob $Item 'Off' }
             'connect' { Connect-UiCustom $Item }
             'remove'  {
