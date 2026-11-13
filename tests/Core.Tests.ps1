@@ -36,6 +36,9 @@ Describe 'Get-HvmDefaultConfig' {
         $c.ConnectMode | Should -Be 'rdp'
         $c.EnableGpu | Should -BeTrue
         $c.PreLaunchTimeoutSeconds | Should -Be 300
+        $c.SshUser | Should -Be ''
+        $c.SshPort | Should -Be 22
+        $c.SshKeyFile | Should -Be ''
     }
     It 'points at config.json next to the scripts' {
         (Get-HvmDefaultConfig).ConfigFile | Should -Be (Get-HvmConfigPath)
@@ -242,6 +245,16 @@ Describe 'Get-HvmVmSettings' {
         $s = Get-HvmVmSettings 'a' $script:f
         $s.PreLaunchScript | Should -Be ''
         $s.Gpu | Should -BeTrue
+        $s.SshUser | Should -Be ''
+        $s.SshPort | Should -Be 0
+        $s.SshKeyFile | Should -Be ''
+    }
+    It 'reads the SSH login of the VM' {
+        Set-Content $script:f '{"Vms":[{"Name":"a","SshUser":"bob","SshPort":2022,"SshKeyFile":"C:\\k\\id"}]}'
+        $s = Get-HvmVmSettings 'a' $script:f
+        $s.SshUser | Should -Be 'bob'
+        $s.SshPort | Should -Be 2022
+        $s.SshKeyFile | Should -Be 'C:\k\id'
     }
 }
 Describe 'Remove-HvmGpuAdapter' {
@@ -783,6 +796,58 @@ Describe 'Wait-HvmRdp' {
         Wait-HvmRdp 'vm' 30 | Should -Be '10.0.0.5'
         Should -Invoke Start-Sleep -Times 1
     }
+    It 'probes the Remote Desktop port' {
+        Mock Get-VMNetworkAdapter { [pscustomobject]@{ IPAddresses = @('10.0.0.5') } }
+        Mock Test-HvmTcpPort { $true }
+        Wait-HvmRdp 'vm' 30 | Should -Be '10.0.0.5'
+        Should -Invoke Test-HvmTcpPort -Times 1 -ParameterFilter { $Port -eq 3389 }
+    }
+}
+
+Describe 'Wait-HvmSsh' {
+    It 'throws a message that names SSH when the deadline has passed' {
+        { Wait-HvmSsh 'vm' 22 0 } | Should -Throw '*did not accept a SSH connection*'
+    }
+    It 'probes the given port and returns the address' {
+        Mock Get-VMNetworkAdapter { [pscustomobject]@{ IPAddresses = @('169.254.1.1', '10.0.0.7') } }
+        Mock Test-HvmTcpPort { $true }
+        Wait-HvmSsh 'vm' 2222 30 | Should -Be '10.0.0.7'
+        Should -Invoke Test-HvmTcpPort -Times 1 -ParameterFilter { $Port -eq 2222 -and $Address -eq '10.0.0.7' }
+    }
+}
+
+Describe 'Get-HvmSshArgs' {
+    It 'is just the address without a user, port or key' {
+        @(Get-HvmSshArgs '10.0.0.5' '' 22 '') | Should -Be @('10.0.0.5')
+    }
+    It 'treats port 0 as the default port' {
+        @(Get-HvmSshArgs '10.0.0.5' '' 0 '') | Should -Be @('10.0.0.5')
+    }
+    It 'puts the user in front of the address' {
+        @(Get-HvmSshArgs '10.0.0.5' 'bob' 22 '') | Should -Be @('bob@10.0.0.5')
+    }
+    It 'adds a non-default port' {
+        @(Get-HvmSshArgs 'h' '' 2222 '') | Should -Be @('-p', '2222', 'h')
+    }
+    It 'adds a quoted key file' {
+        @(Get-HvmSshArgs 'h' 'bob' 22 'C:\my keys\id_ed25519') | Should -Be @('-i', '"C:\my keys\id_ed25519"', 'bob@h')
+    }
+}
+
+Describe 'Connect-HvmSsh' {
+    BeforeEach { Mock Start-Process {} }
+    It 'explains how to get ssh.exe when it is missing' {
+        Mock Get-Command { $null }
+        { Connect-HvmSsh '10.0.0.5' '' 22 '' } | Should -Throw '*OpenSSH Client*'
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'starts ssh.exe with the built arguments' {
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\Windows\System32\OpenSSH\ssh.exe' } }
+        Connect-HvmSsh '10.0.0.5' 'bob' 2222 ''
+        Should -Invoke Start-Process -Times 1 -ParameterFilter {
+            $FilePath -eq 'C:\Windows\System32\OpenSSH\ssh.exe' -and ($ArgumentList -join ' ') -eq '-p 2222 bob@10.0.0.5'
+        }
+    }
 }
 
 Describe 'Get-HvmRdpLines' {
@@ -831,6 +896,25 @@ Describe 'Connect-HvmVm' {
         Connect-HvmVm 'vm' (New-Cfg)
         Connect-HvmVm 'vm' (New-Cfg @{ RdpSign = $false })
         Should -Invoke Start-Process -Times 3
+    }
+    Context 'ssh mode' {
+        BeforeEach {
+            Mock Wait-HvmSsh { '10.0.0.9' }
+            Mock Connect-HvmSsh {}
+            Mock Get-HvmVmSettings { [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true; SshUser = ''; SshPort = 0; SshKeyFile = '' } }
+        }
+        It 'uses the global SSH settings' {
+            Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'ssh'; SshUser = 'root'; SshPort = 2200; SshKeyFile = 'C:\k' })
+            Should -Invoke Wait-HvmSsh -Times 1 -ParameterFilter { $VMName -eq 'vm' -and $Port -eq 2200 }
+            Should -Invoke Connect-HvmSsh -Times 1 -ParameterFilter { $Address -eq '10.0.0.9' -and $User -eq 'root' -and $Port -eq 2200 -and $KeyFile -eq 'C:\k' }
+            Should -Invoke Start-Process -Times 0
+        }
+        It 'lets the VM override user, port and key' {
+            Mock Get-HvmVmSettings { [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true; SshUser = 'bob'; SshPort = 2022; SshKeyFile = 'C:\vm.key' } }
+            Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'ssh'; SshUser = 'root'; SshPort = 2200; SshKeyFile = 'C:\k'; ConfigFile = 'S:\c.json' })
+            Should -Invoke Get-HvmVmSettings -Times 1 -ParameterFilter { $VMName -eq 'vm' -and $ConfigFile -eq 'S:\c.json' }
+            Should -Invoke Connect-HvmSsh -Times 1 -ParameterFilter { $User -eq 'bob' -and $Port -eq 2022 -and $KeyFile -eq 'C:\vm.key' }
+        }
     }
 }
 
@@ -907,6 +991,19 @@ Describe 'Start-HvmVm' {
         Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
         Start-HvmVm 'vm' (New-Cfg @{ ConfigFile = 'S:\my-config.json' })
         Should -Invoke Get-HvmVmSettings -Times 1 -ParameterFilter { $VMName -eq 'vm' -and $ConfigFile -eq 'S:\my-config.json' }
+    }
+    It 'connects with the requested mode without changing the caller''s config' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Off' } }
+        $cfg = New-Cfg
+        Start-HvmVm 'vm' $cfg 'ssh'
+        Should -Invoke Connect-HvmVm -Times 1 -ParameterFilter { $Config.ConnectMode -eq 'ssh' }
+        $cfg.ConnectMode | Should -Be 'rdp'
+    }
+    It 'uses the requested mode for a running VM too' {
+        Mock Get-VM { [pscustomobject]@{ State = 'Running' } }
+        Start-HvmVm 'vm' (New-Cfg) 'ssh'
+        Should -Invoke Connect-HvmVm -Times 1 -ParameterFilter { $Config.ConnectMode -eq 'ssh' }
+        Should -Invoke Start-VM -Times 0
     }
     It 'does not run the pre-launch script when the VM is already running' {
         Mock Get-VM { [pscustomobject]@{ State = 'Running' } }

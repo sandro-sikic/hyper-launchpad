@@ -3,7 +3,7 @@
 #
 # All settings live in ONE file, config.json next to these scripts:
 #   Settings     every tunable value of Get-HvmDefaultConfig (GPU filter, Remote Desktop options, timeouts, ...)
-#   Vms          per VM: PreLaunchScript and the Gpu pass-through switch (written by the Edit window)
+#   Vms          per VM: PreLaunchScript, the Gpu pass-through switch and the SSH user/port/key (written by the Edit window)
 #   Connections  the custom Remote Desktop connections (written by the window)
 #   GpuCache     the host GPU driver file scan, refreshed automatically when the driver changes
 
@@ -14,7 +14,10 @@ function Get-HvmDefaultConfig {
         GpuFilter             = 'NVIDIA'   # only host GPUs whose name contains this (empty = all)
         SetupGpuAdapter       = $true      # add + configure a GPU partition adapter if the VM has none
         CleanOldDrivers       = $true      # wipe previously copied drivers in the VM first
-        ConnectMode           = 'rdp'      # rdp | console | none
+        ConnectMode           = 'rdp'      # rdp | ssh | console | none
+        SshUser               = ''         # default SSH user (empty = ssh asks / uses its own default); a VM can override it
+        SshPort               = 22
+        SshKeyFile            = ''         # private key passed to ssh -i (empty = ssh's default keys / agent)
         RdpUser               = ''
         RdpFullscreen         = $true
         RdpMultimon           = $true
@@ -109,14 +112,18 @@ function Get-HvmConfig([string]$ConfigFile) {
     $cfg
 }
 
-# Per-VM settings saved by the manager window (Edit): a pre-launch script and the GPU pass-through switch.
-# A VM without an entry (or an unreadable file) gets the defaults: no script, GPU pass-through on.
+# Per-VM settings saved by the manager window (Edit): a pre-launch script, the GPU pass-through switch and the SSH
+# login. A VM without an entry (or an unreadable file) gets the defaults: no script, GPU pass-through on, and no SSH
+# override (empty user / key, port 0 = use the global SshUser / SshPort / SshKeyFile).
 function Get-HvmVmSettings([string]$VMName, [string]$ConfigFile) {
-    $settings = [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true }
+    $settings = [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true; SshUser = ''; SshPort = 0; SshKeyFile = '' }
     $hit = @((Read-HvmConfigFile $ConfigFile).Vms | Where-Object { $_.Name -eq $VMName })[0]
     if ($hit) {
         if ($hit.PreLaunchScript) { $settings.PreLaunchScript = "$($hit.PreLaunchScript)" }
         if ($null -ne $hit.Gpu) { $settings.Gpu = [bool]$hit.Gpu }
+        if ($hit.SshUser) { $settings.SshUser = "$($hit.SshUser)" }
+        if ($hit.SshPort) { $settings.SshPort = [int]$hit.SshPort }
+        if ($hit.SshKeyFile) { $settings.SshKeyFile = "$($hit.SshKeyFile)" }
     }
     $settings
 }
@@ -463,19 +470,41 @@ function Sign-HvmRdpFile([string]$Path) {
     return $false
 }
 
-function Wait-HvmRdp([string]$VMName, [int]$WaitSeconds) {
+# Waits until one of the VM's IPv4 addresses answers on a TCP port and returns that address
+function Wait-HvmPort([string]$VMName, [int]$Port, [int]$WaitSeconds, [string]$What) {
     $deadline = (Get-Date).AddSeconds($WaitSeconds)
-    Write-HvmLog "Waiting for '$VMName' to boot and accept Remote Desktop..."
+    Write-HvmLog "Waiting for '$VMName' to boot and accept $What..."
     while ((Get-Date) -lt $deadline) {
         $ips = (Get-VMNetworkAdapter -VMName $VMName).IPAddresses |
             Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' -and $_ -notmatch '^169\.254\.' }
         foreach ($candidate in $ips) {
-            if (Test-HvmTcpPort $candidate 3389) { return $candidate }
+            if (Test-HvmTcpPort $candidate $Port) { return $candidate }
         }
         Start-Sleep -Seconds 2
     }
-    throw ("'$VMName' did not accept a Remote Desktop connection within $WaitSeconds seconds. " +
+    throw ("'$VMName' did not accept a $What connection within $WaitSeconds seconds. " +
            'Check that the VM has a network adapter connected to a switch, or use console mode.')
+}
+
+function Wait-HvmRdp([string]$VMName, [int]$WaitSeconds) { Wait-HvmPort $VMName 3389 $WaitSeconds 'Remote Desktop' }
+function Wait-HvmSsh([string]$VMName, [int]$Port, [int]$WaitSeconds) { Wait-HvmPort $VMName $Port $WaitSeconds 'SSH' }
+
+# Argument line for ssh.exe (Start-Process joins the items with spaces, so a key path is quoted here)
+function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$KeyFile) {
+    $a = @()
+    if ($Port -gt 0 -and $Port -ne 22) { $a += '-p', "$Port" }
+    if ($KeyFile) { $a += '-i', "`"$KeyFile`"" }
+    $a += if ($User) { "$User@$Address" } else { $Address }
+    $a
+}
+
+# Opens ssh.exe in its own console window. Windows hands that window to the terminal the user configured as the
+# default (Windows Terminal or the classic console), so nothing terminal-specific is needed here.
+function Connect-HvmSsh([string]$Address, [string]$User, [int]$Port, [string]$KeyFile) {
+    $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    if (-not $ssh) { throw 'ssh.exe was not found. Install the "OpenSSH Client" optional feature of Windows (Settings > System > Optional features).' }
+    Write-HvmLog "Opening SSH to $Address..."
+    Start-Process $ssh.Source -ArgumentList (Get-HvmSshArgs $Address $User $Port $KeyFile)
 }
 
 function Get-HvmRdpLines([string]$Ip, $Config) {
@@ -511,10 +540,20 @@ function Get-HvmRdpLines([string]$Ip, $Config) {
     $lines
 }
 
-# Attaches to a running VM exactly like the .bat files: Remote Desktop, console or nothing
+# Attaches to a running VM exactly like the .bat files: Remote Desktop, SSH, console or nothing
 function Connect-HvmVm([string]$VMName, $Config) {
     if ($Config.ConnectMode -eq 'console') {
         Start-Process vmconnect.exe -ArgumentList 'localhost', "`"$VMName`""
+    }
+    elseif ($Config.ConnectMode -eq 'ssh') {
+        # the VM's own SSH user / port / key (Edit window) win over the global ones
+        $vm = Get-HvmVmSettings $VMName $Config.ConfigFile
+        $user = if ($vm.SshUser) { $vm.SshUser } else { $Config.SshUser }
+        $port = if ($vm.SshPort -gt 0) { $vm.SshPort } else { $Config.SshPort }
+        $key = if ($vm.SshKeyFile) { $vm.SshKeyFile } else { $Config.SshKeyFile }
+        $ip = Wait-HvmSsh $VMName $port $Config.RdpWaitSeconds
+        Write-HvmLog "VM is reachable at $ip"
+        Connect-HvmSsh $ip $user $port $key
     }
     elseif ($Config.ConnectMode -eq 'rdp') {
         $ip = Wait-HvmRdp $VMName $Config.RdpWaitSeconds
@@ -538,8 +577,14 @@ function Connect-HvmVm([string]$VMName, $Config) {
 }
 
 # "On": prepare GPU + boot if the VM is off, then attach. Already running = just attach.
-function Start-HvmVm([string]$VMName, $Config) {
+function Start-HvmVm([string]$VMName, $Config, [string]$ConnectMode) {
     if (-not $Config) { $Config = Get-HvmConfig }
+    if ($ConnectMode) {                                        # one-off override of ConnectMode (the SSH button)
+        $copy = [ordered]@{}
+        foreach ($k in $Config.Keys) { $copy[$k] = $Config[$k] }
+        $Config = $copy
+        $Config.ConnectMode = $ConnectMode
+    }
     $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
     if (-not $vm) { throw "No VM named '$VMName' was found. Existing VMs: $((Get-VM).Name -join ', ')" }
 
