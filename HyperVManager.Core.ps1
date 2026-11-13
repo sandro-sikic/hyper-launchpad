@@ -1,4 +1,4 @@
-﻿# Core logic of the Hyper-V manager (no UI): before a VM boots it runs the pre-launch script, sets up GPU
+# Core logic of the Hyper-V manager (no UI): before a VM boots it runs the pre-launch script, sets up GPU
 # acceleration (GPU-P adapter + host driver copy) and Remote Desktop tweaks, then attaches with Remote Desktop.
 #
 # All settings live in ONE file, config.json next to these scripts:
@@ -558,7 +558,8 @@ function Test-HvmPathProtected([string]$Path) {
 }
 
 # Where this copy of the app runs from, and whether that is protected: for the Settings page
-function Get-HvmInstallStatus([string]$Root = $PSScriptRoot, [string]$ConfigFile = (Get-HvmConfigPath)) {
+function Get-HvmInstallStatus([string]$Root = $PSScriptRoot, [string]$ConfigFile = '') {
+    if (-not $ConfigFile) { $ConfigFile = Get-HvmConfigPath }
     [pscustomobject]@{
         Root          = $Root
         ConfigFile    = $ConfigFile

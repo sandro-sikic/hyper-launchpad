@@ -88,7 +88,7 @@ Describe 'Get-UiModel' {
         }
         Set-Content $script:UiConfig ('{"Settings":{"RdpMicrophone":false,"RdpPrinters":true,"RdpDrives":"C:","SshForwardAgent":true},' +
             '"Vms":[{"Name":"b","Hidden":true},{"Name":"a","Hidden":false}],' +
-            '"Connections":[{"Name":"c1","Address":"h1","User":"u","Port":2222,"KeyFile":"k","Fullscreen":false,"Microphone":true,"Drives":"D:","ForwardAgent":false},{"Name":"c2","Address":"h2"}]}')
+            '"Connections":[{"Name":"c1","Address":"h1","User":"u","Port":2222,"KeyFile":"k","Fullscreen":false,"Multimon":false,"Clipboard":false,"Microphone":true,"Printers":false,"Smartcards":true,"Webauthn":true,"Drives":"D:","ForwardAgent":false},{"Name":"c2","Address":"h2"}]}')
     }
     It 'lists the VMs with their numbers and the hidden flag' {
         $m = Get-UiModel
@@ -123,8 +123,8 @@ Describe 'Get-UiModel' {
         $c1 = (Get-UiModel).Custom | Where-Object Name -eq 'c1'
         $c1.Kind | Should -Be 'rdp'; $c1.State | Should -Be 'RDP/SSH'
         $c1.Address | Should -Be 'h1'; $c1.User | Should -Be 'u'; $c1.Port | Should -Be 2222; $c1.KeyFile | Should -Be 'k'
-        $c1.Fullscreen | Should -BeFalse
-        $c1.Microphone | Should -BeTrue
+        $c1.Fullscreen | Should -BeFalse; $c1.Multimon | Should -BeFalse; $c1.Clipboard | Should -BeFalse
+        $c1.Microphone | Should -BeTrue; $c1.Printers | Should -BeFalse; $c1.Smartcards | Should -BeTrue; $c1.Webauthn | Should -BeTrue
         $c1.Drives | Should -Be 'D:'
         $c1.ForwardAgent | Should -BeFalse
     }

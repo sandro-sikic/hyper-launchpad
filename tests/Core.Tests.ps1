@@ -1,4 +1,4 @@
-﻿BeforeAll {
+BeforeAll {
     # Stubs for Windows-only commands so they can be mocked on any OS
     foreach ($n in 'Get-VM', 'Get-VMNetworkAdapter', 'Get-VMSwitch', 'Get-VMGpuPartitionAdapter',
                    'Add-VMGpuPartitionAdapter', 'Set-VMGpuPartitionAdapter', 'Set-VM', 'Get-CimInstance',
@@ -1470,6 +1470,10 @@ Describe 'Get-HvmInstallStatus' {
         $s.ConfigFile | Should -Be 'C:\data\config.json'
         $s.ScriptsSafe | Should -BeTrue
         $s.ConfigSafe | Should -BeFalse
+    }
+    It 'looks up the config file of this copy when none is given' {
+        Mock Test-HvmPathProtected { $true }
+        (Get-HvmInstallStatus 'C:\app').ConfigFile | Should -Be (Get-HvmConfigPath)
     }
 }
 
