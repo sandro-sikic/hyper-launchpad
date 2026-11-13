@@ -81,7 +81,9 @@ function Get-UiModel {
 }
 
 function Get-UiSignature($Model) {
-    ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Hidden)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)|$($_.Status)" }) -join ';') + '#' +
+    # the status text is left out on purpose: it changes every few seconds while a job waits, and a changed signature
+    # rebuilds the whole list (a flash). The window updates that text in place instead (Update-Live).
+    ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Hidden)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)" }) -join ';') + '#' +
     ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error
 }
 

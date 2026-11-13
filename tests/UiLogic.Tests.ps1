@@ -141,7 +141,7 @@ Describe 'Get-UiSignature' {
         $base = [pscustomobject]@{ HyperV = @(New-HvItem @{ Name = 'a' }); Custom = @([pscustomobject]@{ Name = 'c'; Address = 'h'; User = ''; Port = 0; KeyFile = '' }); Error = $null }
         $same = Get-UiSignature $base
         $same | Should -Be (Get-UiSignature $base)
-        foreach ($change in @{ State = 'Running' }, @{ Hidden = $true }, @{ BusyOn = $true }, @{ BusySsh = $true }, @{ BusyOff = $true }, @{ Status = 'x' }) {
+        foreach ($change in @{ State = 'Running' }, @{ Hidden = $true }, @{ BusyOn = $true }, @{ BusySsh = $true }, @{ BusyOff = $true }) {
             $m = [pscustomobject]@{ HyperV = @(New-HvItem (@{ Name = 'a' } + $change)); Custom = $base.Custom; Error = $null }
             Get-UiSignature $m | Should -Not -Be $same
         }
@@ -149,6 +149,13 @@ Describe 'Get-UiSignature' {
         Get-UiSignature $m | Should -Not -Be $same
         $m = [pscustomobject]@{ HyperV = $base.HyperV; Custom = $base.Custom; Error = 'e' }
         Get-UiSignature $m | Should -Not -Be $same
+    }
+    It 'ignores the status text of a job, so a new message does not rebuild the whole list' {
+        # the status changes every few seconds while a Start or SSH waits; a changed signature clears and rebuilds
+        # the panel, which showed as a flash of the whole window every ~10 seconds
+        $quiet = [pscustomobject]@{ HyperV = @(New-HvItem @{ Name = 'a'; Busy = $true; BusySsh = $true; Status = 'Waiting for SSH...' }); Custom = @(); Error = $null }
+        $chatty = [pscustomobject]@{ HyperV = @(New-HvItem @{ Name = 'a'; Busy = $true; BusySsh = $true; Status = 'Still waiting for SSH on 10.0.0.8 port 22 (40s)...' }); Custom = @(); Error = $null }
+        Get-UiSignature $chatty | Should -Be (Get-UiSignature $quiet)
     }
 }
 

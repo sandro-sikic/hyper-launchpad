@@ -284,6 +284,17 @@ public class HvmCard : Panel {
         }
     }
 }
+
+// Stops a control from repainting while it is being rebuilt, and paints it once afterwards, so the user never
+// sees the half-built (or empty) state in between
+public static class HvmRedraw {
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr wParam, IntPtr lParam);
+    public static void Set(Control c, bool on) {
+        if (c == null || !c.IsHandleCreated) return;
+        SendMessage(c.Handle, 0x000B, on ? new IntPtr(1) : IntPtr.Zero, IntPtr.Zero);     // WM_SETREDRAW
+        if (on) c.Invalidate(true);
+    }
+}
 '@
 }
 
@@ -543,8 +554,10 @@ function Update-Ui([switch]$Force) {
         if ($Force -or $sig -ne $script:UiSig) {
             $script:UiSig = $sig
             $script:UiThumbs = @()
-            Render $m
-            Update-UiThumbs
+            # the list is cleared and rebuilt: keep the panel from painting the empty state in between (that was a flash)
+            [HvmRedraw]::Set($script:MPanel, $false)
+            try { Render $m; Update-UiThumbs }
+            finally { [HvmRedraw]::Set($script:MPanel, $true) }
         } else {
             Update-Live $m      # same layout: only refresh the changing numbers (CPU / RAM usage)
         }

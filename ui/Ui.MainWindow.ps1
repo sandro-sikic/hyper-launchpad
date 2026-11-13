@@ -201,6 +201,12 @@ function Update-Live($m) {
             $v = Get-MainVmStat $it
             if ($v) { Set-MainStat $stat $v }
         }
+        # what a running Start / SSH / Stop says: a new message must not rebuild the list, only change this text
+        $note = $script:MStatusLabels[$it.Name]
+        if ($note -and -not $note.IsDisposed) {
+            $text = if ($it.Status) { $it.Status } else { 'Working...' }
+            if ($note.Text -ne $text) { $note.Text = $text; $script:MTip.SetToolTip($note, $text) }       # the tooltip has what the narrow card cuts off
+        }
     }
 }
 # After the window got taller (more VMs): slide it up so it never hangs off the bottom of the screen
@@ -214,7 +220,7 @@ function Move-MainWindowOnScreen {
 function Render($m) {
     $T = $script:MT; $X = $script:MX; $W = $script:MW; $CardH = 96
     Clear-UiPanel $script:MPanel
-    $script:MStats = @{}
+    $script:MStats = @{}; $script:MStatusLabels = @{}
     $y = 10
     foreach ($g in @(@('Hyper-V', $m.HyperV, 'hv'), @('Custom', $m.Custom, 'custom'))) {
         $items = @($g[1])
@@ -254,8 +260,11 @@ function Render($m) {
             $dot = if ($it.Kind -eq 'hv') { [string][char]0x25CF } else { [string][char]0x25CB }
             $c.Controls.Add((New-UiLabel $dot 136 11 16 22 $script:MfDot $dotColor $T.Surface))
             $c.Controls.Add((New-UiLabel $it.Name 152 11 ($W - 152 - 12) 22 $script:MfName $T.Text $T.Surface))
-            if ($it.Kind -eq 'hv' -and $it.Busy -and $it.Status) {       # what a running Start / SSH / Stop is doing right now
-                $c.Controls.Add((New-UiLabel $it.Status 152 33 ($W - 152 - 12) 18 $script:MfSmall $T.Warn $T.Surface))
+            if ($it.Kind -eq 'hv' -and $it.Busy) {       # what a running Start / SSH / Stop is doing right now (kept current by Update-Live)
+                $note = New-UiLabel $(if ($it.Status) { $it.Status } else { 'Working...' }) 152 33 ($W - 152 - 12) 18 $script:MfSmall $T.Warn $T.Surface
+                $c.Controls.Add($note)
+                $script:MStatusLabels[$it.Name] = $note
+                $script:MTip.SetToolTip($note, $note.Text)
             } elseif ($it.Kind -eq 'hv' -and (Get-MainVmStat $it)) {
                 $c.Controls.Add((New-MainStat $it 152 33 ($W - 152 - 12) 18))
             } else {
@@ -986,7 +995,7 @@ function Initialize-MainWindow($Theme, [string]$ConfigFile) {
     $script:MfIconSmall = New-UiFont 'Segoe Fluent Icons' 9
     $script:MTip = New-Object System.Windows.Forms.ToolTip
     $script:MX = 14; $script:MW = 332
-    $script:MStats = @{}
+    $script:MStats = @{}; $script:MStatusLabels = @{}
     $script:MStatusTimer = New-Object System.Windows.Forms.Timer
     $script:MStatusTimer.Interval = 2500
     $script:MStatusTimer.Add_Tick({ $script:MStatusTimer.Stop(); if ($script:MStatus -and -not $script:MStatus.IsDisposed) { $script:MStatus.Text = '' } })
