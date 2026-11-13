@@ -223,6 +223,11 @@ function Render($m) {
         }
         $y += 8
     }
+    # A list taller than the window scrolls vertically, and the scroll bar takes some of the width. Narrow the cards
+    # then (and widen them again once it fits) so the panel never needs a horizontal scroll bar.
+    $needsScroll = ($y + 4) -gt 660
+    $fit = $script:UiForm.ClientSize.Width - 2 * $X - $(if ($needsScroll) { [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth } else { 0 })
+    if ($script:MW -ne $fit) { $script:MW = $fit; Render $m; return }
     $h = [Math]::Min(660, [Math]::Max(110, $y + 4))
     if ($script:UiForm.ClientSize.Height -ne $h) { $script:UiForm.ClientSize = New-Object System.Drawing.Size($script:UiForm.ClientSize.Width, $h) }
     Move-MainWindowOnScreen
