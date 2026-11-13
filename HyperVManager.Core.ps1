@@ -19,6 +19,7 @@ function Get-HvmDefaultConfig {
         SshPort               = 22
         SshKeyFile            = ''         # private key passed to ssh -i (empty = ssh's default keys / agent)
         SshForwardAgent       = $false     # ssh -A: lets the remote host use your ssh-agent (and so your keys) for onward logins
+        SshTerminal           = 'auto'     # terminal the SSH button opens: auto (Windows Terminal if installed, else Command Prompt) or an id of Get-HvmTerminalCatalog
         RdpUser               = ''
         RdpFullscreen         = $true
         RdpMultimon           = $true
@@ -491,11 +492,11 @@ function Wait-HvmPort([string]$VMName, [int]$Port, [int]$WaitSeconds, [string]$W
 function Wait-HvmRdp([string]$VMName, [int]$WaitSeconds) { Wait-HvmPort $VMName 3389 $WaitSeconds 'Remote Desktop' }
 function Wait-HvmSsh([string]$VMName, [int]$Port, [int]$WaitSeconds) { Wait-HvmPort $VMName $Port $WaitSeconds 'SSH' }
 
-# Argument line for ssh.exe (Start-Process joins the items with spaces, so a key path is quoted here)
-function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$KeyFile, [bool]$ForwardAgent = $false) {
+# Arguments for ssh.exe. The key path is quoted for a command line, unless -Raw asks for the plain values.
+function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$KeyFile, [bool]$ForwardAgent = $false, [switch]$Raw) {
     $a = @()
     if ($Port -gt 0 -and $Port -ne 22) { $a += '-p', "$Port" }
-    if ($KeyFile) { $a += '-i', "`"$KeyFile`"" }
+    if ($KeyFile) { $a += '-i', $(if ($Raw) { $KeyFile } else { "`"$KeyFile`"" }) }
     if ($ForwardAgent) {
         $a += '-A'                                         # forward the ssh-agent, not the key file itself
         if ($KeyFile) { $a += '-o', 'AddKeysToAgent=yes' }  # so the -i key is actually in the agent that gets forwarded
@@ -505,17 +506,89 @@ function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$Ke
     $a
 }
 
-# Opens a command shell (cmd /k) in its own console window and runs ssh.exe in it. Windows hands that window to the
-# terminal the user configured as the default (Windows Terminal or the classic console), and /k keeps it open after
-# ssh exits so an error stays readable. The line is run by cmd.exe, so only plain characters are accepted in it.
-function Connect-HvmSsh([string]$Address, [string]$User, [int]$Port, [string]$KeyFile, [bool]$ForwardAgent = $false) {
+# ---------- terminals for the SSH button ----------
+
+# The terminals the app knows how to start ssh in. Id is what the SshTerminal setting stores; Paths are extra places
+# to look (environment variables are expanded) besides PATH and the Windows "App Paths" registry entries.
+function Get-HvmTerminalCatalog {
+    @(
+        [pscustomobject]@{ Id = 'wt';         Name = 'Windows Terminal';   Exe = 'wt.exe';          Paths = @() }
+        [pscustomobject]@{ Id = 'cmd';        Name = 'Command Prompt';     Exe = 'cmd.exe';         Paths = @() }
+        [pscustomobject]@{ Id = 'powershell'; Name = 'Windows PowerShell'; Exe = 'powershell.exe';  Paths = @() }
+        [pscustomobject]@{ Id = 'pwsh';       Name = 'PowerShell 7';       Exe = 'pwsh.exe';        Paths = @('%ProgramFiles%\PowerShell\7\pwsh.exe') }
+        [pscustomobject]@{ Id = 'wezterm';    Name = 'WezTerm';            Exe = 'wezterm-gui.exe'; Paths = @('%ProgramFiles%\WezTerm\wezterm-gui.exe', '%LOCALAPPDATA%\Programs\WezTerm\wezterm-gui.exe') }
+        [pscustomobject]@{ Id = 'alacritty';  Name = 'Alacritty';          Exe = 'alacritty.exe';   Paths = @('%ProgramFiles%\Alacritty\alacritty.exe', '%LOCALAPPDATA%\Programs\Alacritty\alacritty.exe') }
+        [pscustomobject]@{ Id = 'conemu';     Name = 'ConEmu';             Exe = 'ConEmu64.exe';    Paths = @('%ProgramFiles%\ConEmu\ConEmu64.exe', '%ProgramFiles(x86)%\ConEmu\ConEmu64.exe') }
+    )
+}
+
+# Full path of a catalog terminal, or $null when it is not installed
+function Find-HvmTerminal($Entry) {
+    $found = Get-Command $Entry.Exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { return $found.Source }
+    foreach ($candidate in $Entry.Paths) {
+        $full = [Environment]::ExpandEnvironmentVariables($candidate)
+        if (Test-Path -LiteralPath $full) { return $full }
+    }
+    $registered = Get-HvmAppPath $Entry.Exe
+    if ($registered -and (Test-Path -LiteralPath $registered)) { return $registered }
+    $null
+}
+
+# The catalog terminals that are installed on this computer (scanned on every call, so a new install shows up at once)
+function Get-HvmTerminals {
+    @(Get-HvmTerminalCatalog | ForEach-Object {
+        $path = Find-HvmTerminal $_
+        if ($path) { [pscustomobject]@{ Id = $_.Id; Name = $_.Name; Path = $path } }
+    })
+}
+
+# The terminal for a setting value: 'auto' = Windows Terminal when installed, else the Command Prompt. A terminal that
+# is not installed (any more) falls back to the Command Prompt.
+function Resolve-HvmTerminal([string]$Id) {
+    $installed = @(Get-HvmTerminals)
+    $wanted = if (-not $Id -or $Id -eq 'auto') { 'wt' } else { $Id }
+    $hit = $installed | Where-Object { $_.Id -eq $wanted } | Select-Object -First 1
+    if ($hit) { return $hit }
+    if ($Id -and $Id -ne 'auto') { Write-HvmLog "The terminal '$Id' was not found, using the Command Prompt." 'Yellow' }
+    $cmd = $installed | Where-Object { $_.Id -eq 'cmd' } | Select-Object -First 1
+    if ($cmd) { $cmd } else { [pscustomobject]@{ Id = 'cmd'; Name = 'Command Prompt'; Path = 'cmd.exe' } }
+}
+
+# What to start for a terminal: its program and the argument line that runs ssh in a window that stays open.
+# Each terminal has its own way to take a command, and its own quoting.
+function Get-HvmTerminalLaunch($Terminal, [string]$Address, [string]$User, [int]$Port, [string]$KeyFile, [bool]$ForwardAgent) {
+    $line = 'ssh.exe ' + ((Get-HvmSshArgs $Address $User $Port $KeyFile $ForwardAgent) -join ' ')
+    $title = "SSH $Address"
+    $arguments = switch ($Terminal.Id) {
+        'wt'        { "new-tab --title `"$title`" -- $line" }
+        { $_ -in 'powershell', 'pwsh' } {
+            # an encoded command avoids every quoting problem; the arguments are single-quoted inside it
+            $quoted = Get-HvmSshArgs $Address $User $Port $KeyFile $ForwardAgent -Raw | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }
+            $script = '& ssh.exe ' + ($quoted -join ' ')
+            "-NoLogo -NoExit -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script)))"
+        }
+        'wezterm'   { "start -- $line" }
+        'alacritty' { "--title `"$title`" --hold -e $line" }
+        'conemu'    { "-run $line" }
+        default     { "/k $line" }     # cmd: /k keeps the window open after ssh exits
+    }
+    [pscustomobject]@{ FilePath = $Terminal.Path; ArgumentList = $arguments }
+}
+
+# Opens ssh.exe in the chosen terminal ($Terminal = the SshTerminal setting). The terminal inherits this program's
+# administrator rights: Windows does not hand windows of elevated programs to the default terminal, so the app starts
+# the chosen one itself. The values may end up in a shell or in a terminal's own parser, so only plain characters
+# are accepted in them.
+function Connect-HvmSsh([string]$Address, [string]$User, [int]$Port, [string]$KeyFile, [bool]$ForwardAgent = $false, [string]$Terminal = 'auto') {
     $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
     if (-not $ssh) { throw 'ssh.exe was not found. Install the "OpenSSH Client" optional feature of Windows (Settings > System > Optional features).' }
     if ($Address -notmatch '^[A-Za-z0-9._:\[\]-]+$') { throw "'$Address' is not a valid host name or IP address for SSH." }
     if ($User -and $User -notmatch '^[A-Za-z0-9._\\-]+$') { throw "The SSH user name '$User' can only contain letters, digits, dots, dashes, underscores and backslashes." }
-    if ($KeyFile -match '[%"\r\n]') { throw 'The SSH key file path cannot contain % or " characters.' }
+    if ($KeyFile -match '[%";\r\n]') { throw 'The SSH key file path cannot contain %, " or ; characters.' }
     Write-HvmLog "Opening SSH to $Address..."
-    Start-Process cmd.exe -ArgumentList ('/k ssh.exe ' + ((Get-HvmSshArgs $Address $User $Port $KeyFile $ForwardAgent) -join ' '))
+    $launch = Get-HvmTerminalLaunch (Resolve-HvmTerminal $Terminal) $Address $User $Port $KeyFile $ForwardAgent
+    Start-Process $launch.FilePath -ArgumentList $launch.ArgumentList
 }
 
 function Get-HvmRdpLines([string]$Ip, $Config) {
@@ -565,7 +638,7 @@ function Connect-HvmVm([string]$VMName, $Config) {
         $forward = if ($null -ne $vm.SshForwardAgent) { [bool]$vm.SshForwardAgent } else { [bool]$Config.SshForwardAgent }
         $ip = Wait-HvmSsh $VMName $port $Config.RdpWaitSeconds
         Write-HvmLog "VM is reachable at $ip"
-        Connect-HvmSsh $ip $user $port $key $forward
+        Connect-HvmSsh $ip $user $port $key $forward $Config.SshTerminal
     }
     elseif ($Config.ConnectMode -eq 'rdp') {
         $ip = Wait-HvmRdp $VMName $Config.RdpWaitSeconds

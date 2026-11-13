@@ -10,3 +10,12 @@ function Add-HvmCertToStore([string]$StoreName, $Cert) {
         }
     } finally { $store.Close() }
 }
+
+# The program a Windows "App Paths" registry entry points to (installers register themselves there), or $null
+function Get-HvmAppPath([string]$Exe) {
+    foreach ($root in 'HKLM:', 'HKCU:') {
+        $value = (Get-ItemProperty -LiteralPath "$root\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$Exe" -ErrorAction SilentlyContinue).'(default)'
+        if ($value) { return "$value".Trim('"') }
+    }
+    $null
+}

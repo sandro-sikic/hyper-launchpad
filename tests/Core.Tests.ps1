@@ -40,6 +40,7 @@ Describe 'Get-HvmDefaultConfig' {
         $c.SshPort | Should -Be 22
         $c.SshKeyFile | Should -Be ''
         $c.SshForwardAgent | Should -BeFalse
+        $c.SshTerminal | Should -Be 'auto'
     }
     It 'points at config.json next to the scripts' {
         (Get-HvmDefaultConfig).ConfigFile | Should -Be (Get-HvmConfigPath)
@@ -396,6 +397,21 @@ Describe 'Test-HvmTcpPort' {
     }
     It 'is false when the connection attempt throws' {
         Test-HvmTcpPort 'not a valid host name' 22 500 | Should -BeFalse
+    }
+}
+
+Describe 'Get-HvmAppPath' {
+    It 'reads the default value of the machine entry and strips quotes' {
+        Mock Get-ItemProperty { if ($LiteralPath -like 'HKLM:*') { [pscustomobject]@{ '(default)' = '"C:\Apps\x.exe"' } } }
+        Get-HvmAppPath 'x.exe' | Should -Be 'C:\Apps\x.exe'
+    }
+    It 'falls back to the per-user entry' {
+        Mock Get-ItemProperty { if ($LiteralPath -like 'HKCU:*') { [pscustomobject]@{ '(default)' = 'C:\Users\me\x.exe' } } }
+        Get-HvmAppPath 'x.exe' | Should -Be 'C:\Users\me\x.exe'
+    }
+    It 'is null when neither is registered' {
+        Mock Get-ItemProperty { $null }
+        Get-HvmAppPath 'x.exe' | Should -BeNullOrEmpty
     }
 }
 
@@ -852,6 +868,125 @@ Describe 'Get-HvmSshArgs' {
     It 'does not forward the agent by default' {
         @(Get-HvmSshArgs 'h' '' 22 'C:\k') | Should -Not -Contain '-A'
     }
+    It 'gives the key path unquoted with -Raw' {
+        @(Get-HvmSshArgs 'h' '' 22 'C:\my keys\id' $false -Raw) | Should -Be @('-i', 'C:\my keys\id', '--', 'h')
+    }
+}
+
+Describe 'Get-HvmTerminalCatalog' {
+    It 'lists each terminal once, with the Command Prompt among them' {
+        $c = @(Get-HvmTerminalCatalog)
+        ($c.Id | Select-Object -Unique).Count | Should -Be $c.Count
+        $c.Id | Should -Contain 'cmd'
+        $c.Id | Should -Contain 'wt'
+    }
+}
+
+Describe 'Find-HvmTerminal' {
+    BeforeEach {
+        Mock Get-Command { $null }
+        Mock Test-Path { $false }
+        Mock Get-HvmAppPath { $null }
+        $script:entry = [pscustomobject]@{ Id = 'x'; Name = 'X'; Exe = 'x.exe'; Paths = @('%ProgramFiles%\X\x.exe') }
+    }
+    It 'prefers the program found on PATH' {
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\bin\x.exe' } }
+        Find-HvmTerminal $script:entry | Should -Be 'C:\bin\x.exe'
+    }
+    It 'looks in the known install folders next, expanding variables' {
+        Mock Test-Path { $LiteralPath -like '*\X\x.exe' }
+        Find-HvmTerminal $script:entry | Should -Be ([Environment]::ExpandEnvironmentVariables('%ProgramFiles%\X\x.exe'))
+    }
+    It 'then uses the App Paths registry entry when the file exists' {
+        Mock Get-HvmAppPath { 'D:\apps\x.exe' }
+        Mock Test-Path { $LiteralPath -eq 'D:\apps\x.exe' }
+        Find-HvmTerminal $script:entry | Should -Be 'D:\apps\x.exe'
+    }
+    It 'ignores a registry entry whose file is gone' {
+        Mock Get-HvmAppPath { 'D:\gone\x.exe' }
+        Find-HvmTerminal $script:entry | Should -BeNullOrEmpty
+    }
+    It 'is null when the terminal is nowhere' {
+        Find-HvmTerminal $script:entry | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-HvmTerminals' {
+    It 'returns only the installed terminals, with their paths' {
+        Mock Get-HvmTerminalCatalog {
+            @([pscustomobject]@{ Id = 'a'; Name = 'A'; Exe = 'a.exe'; Paths = @() }, [pscustomobject]@{ Id = 'b'; Name = 'B'; Exe = 'b.exe'; Paths = @() })
+        }
+        Mock Find-HvmTerminal { if ($Entry.Id -eq 'b') { 'C:\b.exe' } else { $null } }
+        $t = @(Get-HvmTerminals)
+        $t.Count | Should -Be 1
+        $t[0].Id | Should -Be 'b'
+        $t[0].Name | Should -Be 'B'
+        $t[0].Path | Should -Be 'C:\b.exe'
+    }
+}
+
+Describe 'Resolve-HvmTerminal' {
+    BeforeEach {
+        Mock Write-HvmLog {}
+        $script:wt = [pscustomobject]@{ Id = 'wt'; Name = 'Windows Terminal'; Path = 'C:\wt.exe' }
+        $script:cmd = [pscustomobject]@{ Id = 'cmd'; Name = 'Command Prompt'; Path = 'C:\cmd.exe' }
+        $script:ps = [pscustomobject]@{ Id = 'powershell'; Name = 'Windows PowerShell'; Path = 'C:\ps.exe' }
+        Mock Get-HvmTerminals { @($script:wt, $script:cmd, $script:ps) }
+    }
+    It 'picks Windows Terminal for auto, an empty value, and when it is installed' {
+        (Resolve-HvmTerminal 'auto').Id | Should -Be 'wt'
+        (Resolve-HvmTerminal '').Id | Should -Be 'wt'
+    }
+    It 'falls back to the Command Prompt for auto when Windows Terminal is not installed' {
+        Mock Get-HvmTerminals { @($script:cmd, $script:ps) }
+        (Resolve-HvmTerminal 'auto').Id | Should -Be 'cmd'
+        Should -Invoke Write-HvmLog -Times 0
+    }
+    It 'returns the terminal that was asked for' {
+        (Resolve-HvmTerminal 'powershell').Path | Should -Be 'C:\ps.exe'
+    }
+    It 'warns and uses the Command Prompt when the chosen terminal is gone' {
+        (Resolve-HvmTerminal 'wezterm').Id | Should -Be 'cmd'
+        Should -Invoke Write-HvmLog -Times 1 -ParameterFilter { $Message -like "*'wezterm'*" }
+    }
+    It 'still works when not even the Command Prompt was found' {
+        Mock Get-HvmTerminals { @() }
+        $t = Resolve-HvmTerminal 'auto'
+        $t.Id | Should -Be 'cmd'
+        $t.Path | Should -Be 'cmd.exe'
+    }
+}
+
+Describe 'Get-HvmTerminalLaunch' {
+    BeforeAll {
+        function T($id, $path = "C:\$id.exe") { [pscustomobject]@{ Id = $id; Name = $id; Path = $path } }
+    }
+    It 'opens a Windows Terminal tab with a title' {
+        $l = Get-HvmTerminalLaunch (T 'wt') '10.0.0.5' 'bob' 2222 '' $false
+        $l.FilePath | Should -Be 'C:\wt.exe'
+        $l.ArgumentList | Should -Be 'new-tab --title "SSH 10.0.0.5" -- ssh.exe -p 2222 -- bob@10.0.0.5'
+    }
+    It 'runs a cmd shell that stays open' {
+        $l = Get-HvmTerminalLaunch (T 'cmd') 'h' '' 22 'C:\my keys\id' $true
+        $l.ArgumentList | Should -Be '/k ssh.exe -i "C:\my keys\id" -A -o AddKeysToAgent=yes -- h'
+    }
+    It 'passes WezTerm the command after start --' {
+        (Get-HvmTerminalLaunch (T 'wezterm') 'h' 'u' 22 '' $false).ArgumentList | Should -Be 'start -- ssh.exe -- u@h'
+    }
+    It 'keeps Alacritty open after ssh exits and titles it' {
+        (Get-HvmTerminalLaunch (T 'alacritty') 'h' '' 22 '' $false).ArgumentList | Should -Be '--title "SSH h" --hold -e ssh.exe -- h'
+    }
+    It 'runs the command in ConEmu with -run' {
+        (Get-HvmTerminalLaunch (T 'conemu') 'h' '' 22 '' $false).ArgumentList | Should -Be '-run ssh.exe -- h'
+    }
+    It 'uses an encoded command for both PowerShell editions, with the arguments single-quoted' {
+        foreach ($id in 'powershell', 'pwsh') {
+            $l = Get-HvmTerminalLaunch (T $id) 'h' '' 22 "C:\it's here\id" $false
+            $l.ArgumentList | Should -BeLike '-NoLogo -NoExit -EncodedCommand *'
+            $encoded = ($l.ArgumentList -split ' ')[-1]
+            [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded)) | Should -Be "& ssh.exe '-i' 'C:\it''s here\id' '--' 'h'"
+        }
+    }
 }
 
 Describe 'Connect-HvmSsh' {
@@ -862,7 +997,24 @@ Describe 'Connect-HvmSsh' {
         Should -Invoke Start-Process -Times 0
     }
     Context 'with ssh.exe available' {
-        BeforeEach { Mock Get-Command { [pscustomobject]@{ Source = 'C:\Windows\System32\OpenSSH\ssh.exe' } } }
+        BeforeEach {
+            Mock Get-Command { [pscustomobject]@{ Source = 'C:\Windows\System32\OpenSSH\ssh.exe' } }
+            Mock Resolve-HvmTerminal { [pscustomobject]@{ Id = 'cmd'; Name = 'Command Prompt'; Path = 'cmd.exe' } }
+        }
+        It 'starts the terminal the setting names' {
+            Mock Resolve-HvmTerminal { [pscustomobject]@{ Id = 'wt'; Name = 'Windows Terminal'; Path = 'C:\wt.exe' } }
+            Connect-HvmSsh '10.0.0.5' '' 22 '' $false 'wt'
+            Should -Invoke Resolve-HvmTerminal -Times 1 -ParameterFilter { $Id -eq 'wt' }
+            Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -eq 'C:\wt.exe' -and $ArgumentList -like 'new-tab *ssh.exe -- 10.0.0.5' }
+        }
+        It 'chooses the terminal automatically by default' {
+            Connect-HvmSsh '10.0.0.5' '' 22 ''
+            Should -Invoke Resolve-HvmTerminal -Times 1 -ParameterFilter { $Id -eq 'auto' }
+        }
+        It 'refuses a key path with a semicolon' {
+            { Connect-HvmSsh '10.0.0.5' '' 22 'C:\a;b' } | Should -Throw '*key file path*'
+            Should -Invoke Start-Process -Times 0
+        }
         It 'runs ssh.exe inside a cmd shell that stays open' {
             Connect-HvmSsh '10.0.0.5' 'bob' 2222 ''
             Should -Invoke Start-Process -Times 1 -ParameterFilter {
@@ -959,6 +1111,10 @@ Describe 'Connect-HvmVm' {
             Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'ssh'; SshUser = 'root'; SshPort = 2200; SshKeyFile = 'C:\k'; ConfigFile = 'S:\c.json' })
             Should -Invoke Get-HvmVmSettings -Times 1 -ParameterFilter { $VMName -eq 'vm' -and $ConfigFile -eq 'S:\c.json' }
             Should -Invoke Connect-HvmSsh -Times 1 -ParameterFilter { $User -eq 'bob' -and $Port -eq 2022 -and $KeyFile -eq 'C:\vm.key' }
+        }
+        It 'hands the terminal setting to ssh' {
+            Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'ssh'; SshTerminal = 'wezterm' })
+            Should -Invoke Connect-HvmSsh -Times 1 -ParameterFilter { $Terminal -eq 'wezterm' }
         }
         It 'forwards the agent when the global setting says so' {
             Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'ssh'; SshForwardAgent = $true })
