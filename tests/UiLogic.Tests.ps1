@@ -1,0 +1,305 @@
+BeforeAll {
+    . (Join-Path $PSScriptRoot '..' 'HyperVManager.Platform.ps1')
+    . (Join-Path $PSScriptRoot '..' 'HyperVManager.Core.ps1')
+    . (Join-Path $PSScriptRoot '..' 'HyperVManager.UiLogic.ps1')
+
+    function New-FakeJob([string[]]$Messages) {
+        [pscustomobject]@{ ChildJobs = @([pscustomobject]@{ Information = @($Messages | ForEach-Object { [pscustomobject]@{ MessageData = $_ } }) }) }
+    }
+    function New-HvItem($Overrides = @{}) {
+        $i = @{ Kind = 'hv'; State = 'Off'; Busy = $false; BusyOn = $false; BusySsh = $false; BusyOff = $false }
+        foreach ($k in $Overrides.Keys) { $i[$k] = $Overrides[$k] }
+        [pscustomobject]$i
+    }
+    function Get-Row($Actions, [string]$Key) { @($Actions | Where-Object { $_.Key -eq $Key })[0] }
+}
+
+Describe "UI logic" {
+BeforeEach {
+    $script:UiConfig = Join-Path $TestDrive 'ui-config.json'
+    Remove-Item $script:UiConfig -ErrorAction SilentlyContinue
+    $script:UiJobs = @{}
+}
+
+Describe 'Get-UiEmptyText' {
+    It 'explains an empty Hyper-V group, and a missing Hyper-V' {
+        Get-UiEmptyText ([pscustomobject]@{ Error = $null }) 'hv' | Should -Be 'No virtual machines'
+        Get-UiEmptyText ([pscustomobject]@{ Error = 'boom' }) 'hv' | Should -BeLike '*not available*'
+    }
+    It 'explains an empty custom group' {
+        Get-UiEmptyText ([pscustomobject]@{ Error = $null }) 'custom' | Should -BeLike '*Use Create*'
+    }
+}
+
+Describe 'saved connections' {
+    It 'starts empty, saves, reads back and removes by name' {
+        @(Get-UiCustom).Count | Should -Be 0
+        Save-UiCustom @([pscustomobject]@{ Name = 'a'; Address = 'h1' }, [pscustomobject]@{ Name = 'b'; Address = 'h2' })
+        @(Get-UiCustom).Name | Should -Be @('a', 'b')
+        Remove-UiCustom ([pscustomobject]@{ Name = 'a' })
+        @(Get-UiCustom).Name | Should -Be @('b')
+    }
+}
+
+Describe 'Get-UiJobStatus' {
+    It 'is null without a job, and for a job that has said nothing' {
+        Get-UiJobStatus 'vm' | Should -BeNullOrEmpty
+        $script:UiJobs['hv:vm:On'] = [pscustomobject]@{ ChildJobs = @() }
+        Get-UiJobStatus 'vm' | Should -BeNullOrEmpty
+        $script:UiJobs['hv:vm:On'] = New-FakeJob @()
+        Get-UiJobStatus 'vm' | Should -BeNullOrEmpty
+    }
+    It 'gives the latest message of the job' {
+        $script:UiJobs['hv:vm:Ssh'] = New-FakeJob @('Starting', "Waiting for 'vm' to boot and accept SSH...")
+        Get-UiJobStatus 'vm' | Should -Be "Waiting for 'vm' to boot and accept SSH..."
+    }
+    It 'looks at the other jobs of the VM too, and not at the jobs of another VM' {
+        $script:UiJobs['hv:vm:Off'] = New-FakeJob @("Shutting down 'vm'...")
+        $script:UiJobs['hv:other:On'] = New-FakeJob @('not mine')
+        Get-UiJobStatus 'vm' | Should -Be "Shutting down 'vm'..."
+    }
+}
+
+Describe 'Write-UiLog' {
+    It 'appends a dated line to the log in the temp folder' {
+        $env:TEMP = $TestDrive
+        Write-UiLog 'first'
+        Write-UiLog 'second'
+        $lines = Get-Content (Join-Path $TestDrive 'hvm-ui-error.log')
+        $lines.Count | Should -Be 2
+        $lines[0] | Should -BeLike '* first'
+        $lines[1] | Should -BeLike '* second'
+    }
+    It 'never throws when the log cannot be written' {
+        $env:TEMP = Join-Path $TestDrive 'no\such\folder'
+        { Write-UiLog 'x' } | Should -Not -Throw
+    }
+}
+
+Describe 'Get-UiModel' {
+    BeforeEach {
+        Mock Get-HvmVmList {
+            @([pscustomobject]@{ Name = 'a'; State = 'Running'; Cpus = 2; RamBytes = 1GB; CpuUsage = 5; RamUsedBytes = 1GB; RamDemandBytes = 0 },
+              [pscustomobject]@{ Name = 'b'; State = 'Off'; Cpus = 4; RamBytes = 2GB; CpuUsage = 0; RamUsedBytes = 0; RamDemandBytes = 0 })
+        }
+        Set-Content $script:UiConfig ('{"Settings":{"RdpMicrophone":false,"RdpPrinters":true,"RdpDrives":"C:","SshForwardAgent":true},' +
+            '"Vms":[{"Name":"b","Hidden":true},{"Name":"a","Hidden":false}],' +
+            '"Connections":[{"Name":"c1","Address":"h1","User":"u","Port":2222,"KeyFile":"k","Fullscreen":false,"Microphone":true,"Drives":"D:","ForwardAgent":false},{"Name":"c2","Address":"h2"}]}')
+    }
+    It 'lists the VMs with their numbers and the hidden flag' {
+        $m = Get-UiModel
+        $m.Error | Should -BeNullOrEmpty
+        $a = $m.HyperV | Where-Object Name -eq 'a'; $b = $m.HyperV | Where-Object Name -eq 'b'
+        $a.Kind | Should -Be 'hv'; $a.State | Should -Be 'Running'; $a.Cpus | Should -Be 2
+        $a.Hidden | Should -BeFalse
+        $b.Hidden | Should -BeTrue
+    }
+    It 'marks which buttons of a VM are busy and takes the status of its jobs' {
+        $script:UiJobs['hv:a:Ssh'] = New-FakeJob @('Waiting for SSH')
+        $m = Get-UiModel
+        $a = $m.HyperV | Where-Object Name -eq 'a'; $b = $m.HyperV | Where-Object Name -eq 'b'
+        $a.BusySsh | Should -BeTrue; $a.BusyOn | Should -BeFalse; $a.BusyOff | Should -BeFalse
+        $a.Busy | Should -BeTrue
+        $a.Status | Should -Be 'Waiting for SSH'
+        $b.Busy | Should -BeFalse
+        $b.Status | Should -BeNullOrEmpty
+    }
+    It 'shows a VM without any entry in the config as visible' {
+        Remove-Item $script:UiConfig
+        ($m = Get-UiModel).HyperV | ForEach-Object { $_.Hidden | Should -BeFalse }
+    }
+    It 'reports a Hyper-V problem and still lists the connections' {
+        Mock Get-HvmVmList { throw 'Hyper-V is off' }
+        $m = Get-UiModel
+        $m.Error | Should -Be 'Hyper-V is off'
+        @($m.HyperV).Count | Should -Be 0
+        @($m.Custom).Count | Should -Be 2
+    }
+    It 'reads a saved connection with its own values' {
+        $c1 = (Get-UiModel).Custom | Where-Object Name -eq 'c1'
+        $c1.Kind | Should -Be 'rdp'; $c1.State | Should -Be 'RDP/SSH'
+        $c1.Address | Should -Be 'h1'; $c1.User | Should -Be 'u'; $c1.Port | Should -Be 2222; $c1.KeyFile | Should -Be 'k'
+        $c1.Fullscreen | Should -BeFalse
+        $c1.Microphone | Should -BeTrue
+        $c1.Drives | Should -Be 'D:'
+        $c1.ForwardAgent | Should -BeFalse
+    }
+    It 'lets a connection that has not set an option follow the Settings page' {
+        $c2 = (Get-UiModel).Custom | Where-Object Name -eq 'c2'
+        $c2.Port | Should -Be 0; $c2.KeyFile | Should -Be ''
+        $c2.Fullscreen | Should -BeTrue; $c2.Multimon | Should -BeTrue; $c2.Clipboard | Should -BeTrue
+        $c2.Microphone | Should -BeFalse           # from the Settings page
+        $c2.Printers | Should -BeTrue              # from the Settings page
+        $c2.Smartcards | Should -BeFalse; $c2.Webauthn | Should -BeFalse
+        $c2.Drives | Should -Be 'C:'               # from the Settings page
+        $c2.ForwardAgent | Should -BeTrue          # from the Settings page
+    }
+}
+
+Describe 'Get-UiSignature' {
+    It 'changes when anything the window shows changes' {
+        $base = [pscustomobject]@{ HyperV = @(New-HvItem @{ Name = 'a' }); Custom = @([pscustomobject]@{ Name = 'c'; Address = 'h'; User = ''; Port = 0; KeyFile = '' }); Error = $null }
+        $same = Get-UiSignature $base
+        $same | Should -Be (Get-UiSignature $base)
+        foreach ($change in @{ State = 'Running' }, @{ Hidden = $true }, @{ BusyOn = $true }, @{ BusySsh = $true }, @{ BusyOff = $true }, @{ Status = 'x' }) {
+            $m = [pscustomobject]@{ HyperV = @(New-HvItem (@{ Name = 'a' } + $change)); Custom = $base.Custom; Error = $null }
+            Get-UiSignature $m | Should -Not -Be $same
+        }
+        $m = [pscustomobject]@{ HyperV = $base.HyperV; Custom = @([pscustomobject]@{ Name = 'c'; Address = 'h'; User = ''; Port = 22; KeyFile = '' }); Error = $null }
+        Get-UiSignature $m | Should -Not -Be $same
+        $m = [pscustomobject]@{ HyperV = $base.HyperV; Custom = $base.Custom; Error = 'e' }
+        Get-UiSignature $m | Should -Not -Be $same
+    }
+}
+
+Describe 'Get-UiRowActions' {
+    It 'offers Start, SSH, Stop and Edit for an off VM, with Stop disabled' {
+        $a = @(Get-UiRowActions (New-HvItem @{ State = 'Off' }))
+        $a.Key | Should -Be @('on', 'ssh', 'off', 'edit')
+        (Get-Row $a 'on').Text | Should -Be 'Start'
+        (Get-Row $a 'on').Enabled | Should -BeTrue
+        (Get-Row $a 'ssh').Enabled | Should -BeTrue
+        (Get-Row $a 'off').Enabled | Should -BeFalse
+        (Get-Row $a 'edit').Enabled | Should -BeTrue
+    }
+    It 'offers Connect for a running VM and enables everything' {
+        $a = @(Get-UiRowActions (New-HvItem @{ State = 'Running' }))
+        (Get-Row $a 'on').Text | Should -Be 'Connect'
+        foreach ($k in 'on', 'ssh', 'off', 'edit') { (Get-Row $a $k).Enabled | Should -BeTrue }
+    }
+    It 'lets a saved or a paused VM be started, but only a paused one stopped' {
+        $saved = @(Get-UiRowActions (New-HvItem @{ State = 'Saved' }))
+        (Get-Row $saved 'on').Text | Should -Be 'Start'
+        (Get-Row $saved 'on').Enabled | Should -BeTrue
+        (Get-Row $saved 'off').Enabled | Should -BeFalse
+        $paused = @(Get-UiRowActions (New-HvItem @{ State = 'Paused' }))
+        (Get-Row $paused 'on').Enabled | Should -BeTrue
+        (Get-Row $paused 'off').Enabled | Should -BeTrue
+    }
+    It 'disables everything but Stop while a state change is under way' {
+        $a = @(Get-UiRowActions (New-HvItem @{ State = 'Starting' }))
+        (Get-Row $a 'on').Enabled | Should -BeFalse
+        (Get-Row $a 'ssh').Enabled | Should -BeFalse
+        (Get-Row $a 'off').Enabled | Should -BeTrue
+    }
+    It 'disables only the clicked button of a running VM, and Edit while anything runs' {
+        $a = @(Get-UiRowActions (New-HvItem @{ State = 'Running'; Busy = $true; BusySsh = $true }))
+        (Get-Row $a 'ssh').Enabled | Should -BeFalse
+        (Get-Row $a 'on').Enabled | Should -BeTrue
+        (Get-Row $a 'off').Enabled | Should -BeTrue
+        (Get-Row $a 'edit').Enabled | Should -BeFalse
+    }
+    It 'keeps both start buttons off while a start still has to boot an off or saved VM' {
+        foreach ($state in 'Off', 'Saved') {
+            $a = @(Get-UiRowActions (New-HvItem @{ State = $state; Busy = $true; BusyOn = $true }))
+            (Get-Row $a 'on').Enabled | Should -BeFalse
+            (Get-Row $a 'ssh').Enabled | Should -BeFalse
+        }
+    }
+    It 'disables Start and SSH while a stop runs, and Stop itself' {
+        $a = @(Get-UiRowActions (New-HvItem @{ State = 'Running'; Busy = $true; BusyOff = $true }))
+        (Get-Row $a 'on').Enabled | Should -BeFalse
+        (Get-Row $a 'ssh').Enabled | Should -BeFalse
+        (Get-Row $a 'off').Enabled | Should -BeFalse
+    }
+    It 'gives a saved connection Connect, SSH and Edit, all enabled' {
+        $a = @(Get-UiRowActions ([pscustomobject]@{ Kind = 'rdp' }))
+        $a.Key | Should -Be @('connect', 'ssh', 'edit')
+        ($a | Where-Object { -not $_.Enabled }).Count | Should -Be 0
+    }
+}
+
+Describe 'per-VM settings' {
+    It 'reads them through the core' {
+        Mock Get-HvmVmSettings { [pscustomobject]@{ Gpu = $false } }
+        (Get-UiVmSetting 'vm').Gpu | Should -BeFalse
+        Should -Invoke Get-HvmVmSettings -Times 1 -ParameterFilter { $VMName -eq 'vm' -and $ConfigFile -eq $script:UiConfig }
+    }
+    It 'saves every setting under the name' {
+        Set-UiVmSetting 'vm' 'vm' 'C:/s.ps1' $false 'bob' 2222 'C:/k' $true
+        $e = (Read-HvmConfigFile $script:UiConfig).Vms | Where-Object Name -eq 'vm'
+        $e.PreLaunchScript | Should -Be 'C:/s.ps1'; $e.Gpu | Should -BeFalse
+        $e.SshUser | Should -Be 'bob'; $e.SshPort | Should -Be 2222; $e.SshKeyFile | Should -Be 'C:/k'; $e.SshForwardAgent | Should -BeTrue
+        $e.PSObject.Properties.Name | Should -Not -Contain 'Hidden'
+    }
+    It 'drops the entry of the old name when a VM is renamed' {
+        Set-UiVmSetting 'old' 'old' '' $true
+        Set-UiVmSetting 'old' 'new' '' $true
+        @((Read-HvmConfigFile $script:UiConfig).Vms).Name | Should -Be @('new')
+    }
+    It 'keeps a hidden VM hidden through a rename and a save' {
+        Set-UiVmHidden 'old' $true
+        Set-UiVmSetting 'old' 'new' '' $true
+        ((Read-HvmConfigFile $script:UiConfig).Vms | Where-Object Name -eq 'new').Hidden | Should -BeTrue
+    }
+    It 'hides a VM that has no entry, hides one that has, and shows it again' {
+        Set-UiVmSetting 'a' 'a' 'C:/x.ps1' $false
+        Set-UiVmHidden 'a' $true
+        Set-UiVmHidden 'b' $true
+        $vms = (Read-HvmConfigFile $script:UiConfig).Vms
+        ($vms | Where-Object Name -eq 'a').Hidden | Should -BeTrue
+        ($vms | Where-Object Name -eq 'a').PreLaunchScript | Should -Be 'C:/x.ps1'
+        ($vms | Where-Object Name -eq 'b').Hidden | Should -BeTrue
+        Set-UiVmHidden 'a' $false
+        ((Read-HvmConfigFile $script:UiConfig).Vms | Where-Object Name -eq 'a').Hidden | Should -BeFalse
+    }
+}
+
+Describe 'Get-UiTerminalOptions' {
+    BeforeEach {
+        Mock Get-HvmTerminals { @([pscustomobject]@{ Id = 'wt'; Name = 'Windows Terminal'; Path = 'C:\wt.exe' }, [pscustomobject]@{ Id = 'cmd'; Name = 'Command Prompt'; Path = 'C:\cmd.exe' }) }
+        Mock Get-HvmTerminalCatalog { @([pscustomobject]@{ Id = 'wezterm'; Name = 'WezTerm' }) }
+    }
+    It 'lists Auto and every installed terminal' {
+        $o = Get-UiTerminalOptions 'auto'
+        @($o).Count | Should -Be 3
+        $o[0][0] | Should -Be 'auto'; $o[0][1] | Should -Be 'Auto'
+        $o[1][0] | Should -Be 'wt'; $o[2][1] | Should -Be 'Command Prompt'
+    }
+    It 'adds an installed terminal only once and nothing for an empty saved value' {
+        $wt = Get-UiTerminalOptions 'wt'; @($wt).Count | Should -Be 3
+        $none = Get-UiTerminalOptions ''; @($none).Count | Should -Be 3
+    }
+    It 'shows a saved terminal that is no longer installed, by its catalog name' {
+        $o = Get-UiTerminalOptions 'wezterm'
+        @($o).Count | Should -Be 4
+        $o[3][0] | Should -Be 'wezterm'; $o[3][1] | Should -Be 'WezTerm (not installed)'
+    }
+    It 'shows an unknown saved id as it is' {
+        (Get-UiTerminalOptions 'mystery')[3][1] | Should -Be 'mystery (not installed)'
+    }
+}
+
+Describe 'Test-UiPresetCustom' {
+    BeforeAll { $script:presets = @(@('NVIDIA', 'NVIDIA'), @('AMD', 'AMD'), @('Intel', 'Intel')) }
+    It 'is false when the value is a preset, ignoring case' {
+        Test-UiPresetCustom $script:presets 'AMD' $false | Should -BeFalse
+        Test-UiPresetCustom $script:presets 'amd' $false | Should -BeFalse
+    }
+    It 'is true when the value is none of the presets, including an empty one' {
+        Test-UiPresetCustom $script:presets 'RTX 4070' $false | Should -BeTrue
+        Test-UiPresetCustom $script:presets '' $false | Should -BeTrue
+    }
+    It 'is true when Custom was just chosen, even for a preset value' {
+        Test-UiPresetCustom $script:presets 'AMD' $true | Should -BeTrue
+    }
+}
+
+Describe 'Get-UiSshInputProblem' {
+    BeforeAll { $script:key = Join-Path $TestDrive 'id_ed25519'; Set-Content $script:key 'key' }
+    It 'is null for fine values, and for empty ones' {
+        Get-UiSshInputProblem 'bob' '2222' $script:key | Should -BeNullOrEmpty
+        Get-UiSshInputProblem '' '' '' | Should -BeNullOrEmpty
+    }
+    It 'uses the rules of the core for the user and the port' {
+        Get-UiSshInputProblem 'bob&x' '' '' | Should -BeLike '*SSH user name*'
+        Get-UiSshInputProblem '' '70000' '' | Should -BeLike '*SSH port*'
+    }
+    It 'asks for a key file that exists' {
+        Get-UiSshInputProblem '' '' (Join-Path $TestDrive 'missing') | Should -BeLike '*key file was not found*'
+    }
+    It 'reports a bad key path before looking for the file' {
+        Get-UiSshInputProblem '' '' 'C:\a;b' | Should -BeLike '*key file path*'
+    }
+}
+}

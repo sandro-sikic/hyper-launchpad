@@ -11,6 +11,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $script:UiRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $script:UiRoot 'HyperVManager.Platform.ps1')
 . (Join-Path $script:UiRoot 'HyperVManager.Core.ps1')
+. (Join-Path $script:UiRoot 'HyperVManager.UiLogic.ps1')
 
 if (-not ('HvmButton' -as [type])) {
     Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
@@ -363,12 +364,7 @@ function Clear-UiPanel($Panel) {
     $Panel.ResumeLayout()
 }
 
-function Get-UiEmptyText($Model, [string]$Group) {
-    if ($Group -eq 'hv') { if ($Model.Error) { 'Hyper-V is not available on this PC' } else { 'No virtual machines' } }
-    else { 'No connections yet. Use Create to add one.' }
-}
 
-# ---------- saved custom RDP connections (Connections section of config.json) ----------
 
 function Initialize-Ui([string]$ConfigFile, $Theme) {
     $script:UiConfig = if ($ConfigFile) { $ConfigFile } else { Get-HvmConfigPath }
@@ -378,82 +374,6 @@ function Initialize-Ui([string]$ConfigFile, $Theme) {
     Initialize-HvmConfigFile $script:UiConfig     # a first run creates config.json with every setting listed
 }
 
-function Get-UiCustom { @((Read-HvmConfigFile $script:UiConfig).Connections) }
-
-function Save-UiCustom($Items) {
-    $list = @($Items)
-    Update-HvmConfigFile $script:UiConfig { param($data) $data.Connections = $list }.GetNewClosure()
-}
-
-function Remove-UiCustom($Item) {
-    Save-UiCustom @(Get-UiCustom | Where-Object { $_.Name -ne $Item.Name })
-}
-# ---------- model ----------
-
-function Get-UiModel {
-    $hv = @(); $err = $null
-    # VMs the user hid (Hidden in their Vms entry of config.json); a VM without an entry, such as a new one, is shown
-    $hidden = @((Read-HvmConfigFile $script:UiConfig).Vms | Where-Object { $_.Hidden -eq $true } | ForEach-Object { "$($_.Name)" })
-    try {
-        $hv = @(Get-HvmVmList | ForEach-Object {
-            [pscustomobject]@{
-                Kind = 'hv'; Name = $_.Name; State = $_.State; Detail = $_.State; Hidden = ($hidden -contains $_.Name); Busy = $false; BusyOn = $false; BusySsh = $false; BusyOff = $false
-                Cpus = $_.Cpus; RamBytes = $_.RamBytes; CpuUsage = $_.CpuUsage; RamUsedBytes = $_.RamUsedBytes; RamDemandBytes = $_.RamDemandBytes
-            }
-        })
-    } catch { $err = $_.Exception.Message }
-    foreach ($i in $hv) {                       # one background job per VM and button, so Connect and SSH run independently
-        $i.BusyOn = $script:UiJobs.ContainsKey("hv:$($i.Name):On")
-        $i.BusySsh = $script:UiJobs.ContainsKey("hv:$($i.Name):Ssh")
-        $i.BusyOff = $script:UiJobs.ContainsKey("hv:$($i.Name):Off")
-        $i.Busy = $i.BusyOn -or $i.BusySsh -or $i.BusyOff
-    }
-    $global = Get-HvmConfig $script:UiConfig        # the sharing options of a connection that has not set them yet follow the Settings page
-    $cu = @(Get-UiCustom | ForEach-Object {
-        [pscustomobject]@{
-            Kind = 'rdp'; Name = "$($_.Name)"; State = 'RDP/SSH'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
-            Port = $(if ($_.Port) { [int]$_.Port } else { 0 }); KeyFile = "$($_.KeyFile)"
-            Fullscreen = if ($null -ne $_.Fullscreen) { [bool]$_.Fullscreen } else { $true }
-            Multimon   = if ($null -ne $_.Multimon)   { [bool]$_.Multimon }   else { $true }
-            Clipboard  = if ($null -ne $_.Clipboard)  { [bool]$_.Clipboard }  else { $true }
-            Microphone = if ($null -ne $_.Microphone) { [bool]$_.Microphone } else { [bool]$global.RdpMicrophone }
-            Printers   = if ($null -ne $_.Printers)   { [bool]$_.Printers }   else { [bool]$global.RdpPrinters }
-            Smartcards = if ($null -ne $_.Smartcards) { [bool]$_.Smartcards } else { [bool]$global.RdpSmartcards }
-            Webauthn   = if ($null -ne $_.Webauthn)   { [bool]$_.Webauthn }   else { [bool]$global.RdpWebauthn }
-            Drives     = if ($null -ne $_.Drives)     { "$($_.Drives)" }      else { "$($global.RdpDrives)" }
-            ForwardAgent = if ($null -ne $_.ForwardAgent) { [bool]$_.ForwardAgent } else { [bool]$global.SshForwardAgent }
-        }
-    })
-    [pscustomobject]@{ HyperV = $hv; Custom = $cu; Error = $err }
-}
-
-function Get-UiSignature($Model) {
-    ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Hidden)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)" }) -join ';') + '#' +
-    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error
-}
-
-# The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect (RDP) + SSH + Edit (Edit also holds Delete)
-function Get-UiRowActions($Item) {
-    if ($Item.Kind -eq 'hv') {
-        $first = if ($Item.State -eq 'Running') { 'Connect' } else { 'Start' }
-        # Each button is disabled only by its own running job, so after Connect you can still SSH and the other way round.
-        # While the VM is still Off a pending start owns the boot (pre-launch script, GPU setup), so then both stay disabled.
-        $booting = ($Item.State -eq 'Off' -and ($Item.BusyOn -or $Item.BusySsh))
-        $usable = (($Item.State -in 'Off', 'Running') -and -not $Item.BusyOff -and -not $booting)
-        @(
-            @{ Key = 'on';  Text = $first; Enabled = ($usable -and -not $Item.BusyOn) },
-            @{ Key = 'ssh'; Text = 'SSH';  Enabled = ($usable -and -not $Item.BusySsh) },
-            @{ Key = 'off'; Text = 'Stop'; Enabled = ($Item.State -ne 'Off' -and -not $Item.BusyOff) },     # also while a Start / SSH is busy: Stop cancels it
-            @{ Key = 'edit'; Text = 'Edit'; Enabled = (-not $Item.Busy) }
-        )
-    } else {
-        @(
-            @{ Key = 'connect'; Text = 'Connect'; Enabled = $true },
-            @{ Key = 'ssh';     Text = 'SSH';     Enabled = $true },
-            @{ Key = 'edit';    Text = 'Edit';    Enabled = $true }
-        )
-    }
-}
 
 # ---------- actions ----------
 
@@ -503,7 +423,6 @@ function Show-UiError([string]$Message) {
 }
 
 function Connect-UiCustomSsh($Item) {
-    if ("$($Item.User)" -match '[\s"@]') { throw "The user name '$($Item.User)' cannot be used for SSH (no spaces, quotes or @). Edit the connection." }
     Connect-HvmSsh $Item.Address $Item.User $Item.Port $Item.KeyFile ([bool]$Item.ForwardAgent) (Get-HvmConfig $script:UiConfig).SshTerminal
 }
 
@@ -519,35 +438,13 @@ function Connect-UiCustom($Item) {
         Set-Content -LiteralPath $file -Encoding Unicode
     # a signed file from a trusted local certificate skips the "publisher can't be identified" security warning;
     # if signing is off or fails the connection still opens, Windows just shows its prompt
-    if ($cfg.RdpSign) { try { [void](Add-HvmRdpSignature $file) } catch { } }
+    if ($cfg.RdpSign) {
+        try { if (-not (Add-HvmRdpSignature $file)) { Write-UiLog "Could not sign '$file'; Windows will show its security prompt." } }
+        catch { Write-UiLog "Signing '$file' failed ($($_.Exception.Message)); Windows will show its security prompt." }
+    }
     Start-Process mstsc.exe -ArgumentList "`"$file`""
 }
 
-# ---------- per-VM settings (Vms section of config.json) ----------
-
-# Pre-launch script and GPU pass-through switch of a Hyper-V VM (defaults: no script, GPU on)
-function Get-UiVmSetting([string]$Name) { Get-HvmVmSettings $Name $script:UiConfig }
-
-# Saves the settings under the (possibly new) name and drops the entry of the old name
-function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [bool]$Gpu, [string]$SshUser = '', [int]$SshPort = 0, [string]$SshKeyFile = '', [bool]$SshForwardAgent = $false) {
-    $entry = [pscustomobject]@{ Name = $NewName; PreLaunchScript = $Script; Gpu = $Gpu; SshUser = $SshUser; SshPort = $SshPort; SshKeyFile = $SshKeyFile; SshForwardAgent = $SshForwardAgent }
-    Update-HvmConfigFile $script:UiConfig {
-        param($data)
-        $previous = @($data.Vms | Where-Object { $_.Name -eq $OldName })[0]      # a renamed VM stays hidden if it was hidden
-        if ($previous -and $previous.Hidden -eq $true) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $true }
-        $data.Vms = @(@($data.Vms | Where-Object { $_.Name -ne $OldName -and $_.Name -ne $NewName }) + $entry)
-    }.GetNewClosure()
-}
-
-# Hides or shows a Hyper-V VM in the list (kept in its Vms entry; no entry = shown)
-function Set-UiVmHidden([string]$Name, [bool]$Hidden) {
-    Update-HvmConfigFile $script:UiConfig {
-        param($data)
-        $entry = @($data.Vms | Where-Object { $_.Name -eq $Name })[0]
-        if ($entry) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $Hidden -Force }
-        else { $data.Vms = @(@($data.Vms) + [pscustomobject]@{ Name = $Name; Hidden = $Hidden }) }
-    }.GetNewClosure()
-}
 function Invoke-UiAction($Item, [string]$Key) {
     try {
         switch ($Key) {
@@ -651,8 +548,14 @@ function Update-Ui([switch]$Force) {
         } else {
             Update-Live $m      # same layout: only refresh the changing numbers (CPU / RAM usage)
         }
+        $script:UiLastError = $null
     } catch {
-        Add-Content -LiteralPath (Join-Path $env:TEMP 'hvm-ui-error.log') -Value "$(Get-Date -Format s) $($_.Exception.Message)`n$($_.ScriptStackTrace)"
+        Write-UiLog "$($_.Exception.Message)`n$($_.ScriptStackTrace)"
+        # the same problem repeats every refresh: tell the user once, not every 1.5 seconds
+        if ($script:UiLastError -ne $_.Exception.Message) {
+            $script:UiLastError = $_.Exception.Message
+            Show-UiError "The window could not refresh: $($_.Exception.Message)`n(Details are in $(Join-Path $env:TEMP 'hvm-ui-error.log'))"
+        }
     }
 }
 
@@ -661,7 +564,10 @@ function Assert-UiAdmin([string]$ScriptPath, [string]$ConfigFile) {
     if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { return }
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', "`"$ScriptPath`"")
     if ($ConfigFile) { $argList += @('-ConfigFile', "`"$ConfigFile`"") }
-    Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
+    try { Start-Process powershell.exe -Verb RunAs -ArgumentList $argList }
+    catch {         # the UAC prompt was declined (or elevation is not possible): say so instead of closing silently
+        [void][System.Windows.Forms.MessageBox]::Show("Hyper-V Manager needs administrator rights to manage virtual machines, so it cannot start.`n`n$($_.Exception.Message)", 'Hyper-V Manager', 'OK', 'Warning')
+    }
     exit
 }
 

@@ -254,7 +254,9 @@ function Render($m) {
             $dot = if ($it.Kind -eq 'hv') { [string][char]0x25CF } else { [string][char]0x25CB }
             $c.Controls.Add((New-UiLabel $dot 136 11 16 22 $script:MfDot $dotColor $T.Surface))
             $c.Controls.Add((New-UiLabel $it.Name 152 11 ($W - 152 - 12) 22 $script:MfName $T.Text $T.Surface))
-            if ($it.Kind -eq 'hv' -and (Get-MainVmStat $it)) {
+            if ($it.Kind -eq 'hv' -and $it.Busy -and $it.Status) {       # what a running Start / SSH / Stop is doing right now
+                $c.Controls.Add((New-UiLabel $it.Status 152 33 ($W - 152 - 12) 18 $script:MfSmall $T.Warn $T.Surface))
+            } elseif ($it.Kind -eq 'hv' -and (Get-MainVmStat $it)) {
                 $c.Controls.Add((New-MainStat $it 152 33 ($W - 152 - 12) 18))
             } else {
                 $c.Controls.Add((New-UiLabel $it.Detail 152 33 ($W - 152 - 12) 18 $script:MfSmall $T.Muted $T.Surface))
@@ -325,7 +327,10 @@ $script:MSettingGroups = @(
     ) },
     @{ Title = 'Security'; Items = @(
         @{ Key = 'RdpSign'; Type = 'toggle'; Label = 'Sign the Remote Desktop file'; Desc = 'Signs the connection file with a local certificate so Windows skips its security prompt.' },
-        @{ Key = 'AllowBlankPasswordRdp'; Type = 'toggle'; Label = 'Allow a blank password'; Desc = 'Lets Remote Desktop sign in to VM accounts without a password. Refused automatically when the VM is on an external switch.' }
+        @{ Key = 'AllowBlankPasswordRdp'; Type = 'toggle'; Label = 'Allow a blank password'; Desc = 'Lets Remote Desktop sign in to VM accounts without a password. Refused automatically when the VM is on an external switch.' },
+        @{ Key = 'RequireSecurePreLaunch'; Type = 'toggle'; Label = 'Only run protected pre-launch scripts'; Desc = 'This app runs as administrator, so a pre-launch script that any user can edit is a way to get code run as administrator. With this on, a script is only run when only administrators can change it and its folder.' },
+        @{ Key = 'RemoveSigningCert'; Type = 'action'; Label = 'Signing certificate'; Button = 'Remove'; Desc = 'Signing Remote Desktop files makes this PC trust a local certificate. Remove it from the certificate stores here; it is created again the next time a file is signed unless signing is off.'; Run = { Invoke-MainRemoveSigningCert } },
+        @{ Key = 'InstallStatus'; Type = 'info'; Label = 'Where this copy runs'; Desc = { Get-MainInstallNote } }
     ) }
 )
 
@@ -379,20 +384,6 @@ function Save-MainField($Field) {
 # Fields that were typed in but not left yet (for example when you press Back or close the window right away)
 function Save-MainPendingFields {
     foreach ($field in $script:MSettingFields) { if (-not $field.IsDisposed) { Save-MainField $field } }
-}
-
-# The terminals for the drop-down: Auto, every installed terminal, and (so the page shows what is really saved)
-# the saved one when it is not installed any more. Each option is @(value, caption).
-function Get-MainTerminalOptions([string]$Saved) {
-    $installed = @(Get-HvmTerminals)
-    $options = @()
-    $options += , @('auto', 'Auto')
-    foreach ($t in $installed) { $options += , @($t.Id, $t.Name) }
-    if ($Saved -and $Saved -ne 'auto' -and ($installed.Id -notcontains $Saved)) {
-        $name = @(Get-HvmTerminalCatalog | Where-Object { $_.Id -eq $Saved } | ForEach-Object { $_.Name })[0]
-        $options += , @($Saved, "$(if ($name) { $name } else { $Saved }) (not installed)")
-    }
-    , $options
 }
 
 # A drop-down in the theme colors: a button showing the chosen caption that opens a list of the options.
@@ -453,6 +444,21 @@ function Select-MainChoice([string]$Key, [string]$Value) {
     foreach ($button in $script:MSettingChoices[$Key]) { Set-MainChoiceLook $button ($button.Tag.Value -eq $Value) }
 }
 
+# The "Remove" button of the signing certificate setting
+function Invoke-MainRemoveSigningCert {
+    $answer = [System.Windows.Forms.MessageBox]::Show("Remove the local certificate that signs Remote Desktop files from this PC's certificate stores?`n`nWindows shows its security prompt for Remote Desktop files again until a file is signed with a new certificate.", 'Hyper-V Manager', 'YesNo', 'Question')
+    if ($answer -ne 'Yes') { return }
+    try { Set-MainStatus $(if ((Remove-HvmSigningCert) -gt 0) { 'Certificate removed' } else { 'There was no certificate to remove' }) }
+    catch { Set-MainStatus "Could not remove it: $($_.Exception.Message)" $true }
+}
+
+# The note of the "Where this copy runs" setting: is what runs as administrator protected from normal-user programs?
+function Get-MainInstallNote {
+    $s = Get-HvmInstallStatus
+    if ($s.ScriptsSafe -and $s.ConfigSafe) { return 'This copy and its settings file can only be changed by administrators.' }
+    "This copy ($($s.Root)) or its settings file can be changed without administrator rights, and this app runs them as administrator. To protect them, install it with tools\Install-HyperVManager.ps1."
+}
+
 # A preset button of a 'presets' setting: a preset saves its value, Custom only shows the text field (the saved value
 # stays as it is until something is typed). The page is rebuilt to show or hide the field, keeping the scroll position.
 function Select-MainPreset([string]$Key, [string]$Value, [bool]$Custom) {
@@ -471,7 +477,7 @@ function Reset-MainSettings {
 
 function Restore-MainDefaults {
     $defaults = Get-HvmTunableSettings
-    $keys = @($script:MSettingGroups | ForEach-Object { $_.Items } | ForEach-Object { $_.Key })
+    $keys = @($script:MSettingGroups | ForEach-Object { $_.Items } | Where-Object { $_.Type -notin "action", "info" } | ForEach-Object { $_.Key })    # buttons and notes hold no value
     try {
         Update-HvmConfigFile $script:UiConfig { param($data) foreach ($k in $keys) { $data.Settings[$k] = $defaults[$k] } }.GetNewClosure()
         $script:MPresetCustom = @{}
@@ -509,25 +515,34 @@ function Build-MainSettings($Panel, [int]$cx, [int]$cw) {
         $cy += 14
         foreach ($item in $group.Items) {
             $value = $cfg[$item.Key]
+            $desc = if ($item.Desc -is [scriptblock]) { & $item.Desc } else { $item.Desc }     # a note can be worked out when the page is built
             if ($item.Type -eq 'toggle') {
                 $toggle = New-MainToggle $item.Label $cx $cy $cw ([bool]$value)
                 $toggle.Tag = @{ Key = $item.Key }
                 $toggle.Add_CheckedChanged({ Save-MainSetting $this.Tag.Key $this.Checked })
                 $Panel.Controls.Add($toggle)
                 $cy += 28
-                if ($item.Desc) {
-                    $note = New-MainNote $item.Desc ($cx + 46) $cy ($cw - 46) $script:MfSmall $T.Muted
+                if ($desc) {
+                    $note = New-MainNote $desc ($cx + 46) $cy ($cw - 46) $script:MfSmall $T.Muted
                     $Panel.Controls.Add($note); $cy += $note.Height + 2
                 }
                 $cy += 12
             } else {
                 $Panel.Controls.Add((New-UiLabel $item.Label $cx $cy $cw 20 $script:MfLabel $T.Text $T.Back))
                 $cy += 21
-                if ($item.Desc) {
-                    $note = New-MainNote $item.Desc $cx $cy $cw $script:MfSmall $T.Muted
+                if ($desc) {
+                    $note = New-MainNote $desc $cx $cy $cw $script:MfSmall $T.Muted
                     $Panel.Controls.Add($note); $cy += $note.Height + 6
                 }
-                if ($item.Type -eq 'choice') {
+                if ($item.Type -eq 'info') {
+                    $cy += 10                                   # a note only: nothing to click or type
+                } elseif ($item.Type -eq 'action') {
+                    $act = New-UiBtn $item.Button $cx $cy 110 34 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfBody $border $T.Back
+                    $act.Tag = @{ Run = $item.Run }
+                    $act.Add_Click({ & $this.Tag.Run })
+                    $Panel.Controls.Add($act)
+                    $cy += 34 + 16
+                } elseif ($item.Type -eq 'choice') {
                     $gap = 6; $bw = [int](($cw - $gap * ($item.Options.Count - 1)) / $item.Options.Count)
                     $buttons = @(); $i = 0
                     foreach ($option in $item.Options) {
@@ -541,7 +556,7 @@ function Build-MainSettings($Panel, [int]$cx, [int]$cw) {
                     $cy += 34 + 16
                 } elseif ($item.Type -eq 'presets') {
                     # a saved value that matches no preset (or Custom just clicked) means Custom
-                    $isCustom = [bool]$script:MPresetCustom[$item.Key] -or (@($item.Options | ForEach-Object { $_[0] }) -notcontains "$value")
+                    $isCustom = Test-UiPresetCustom $item.Options "$value" ([bool]$script:MPresetCustom[$item.Key])
                     $all = @($item.Options) + , @('', 'Custom')
                     $gap = 6; $bw = [int](($cw - $gap * ($all.Count - 1)) / $all.Count)
                     $i = 0
@@ -563,7 +578,7 @@ function Build-MainSettings($Panel, [int]$cx, [int]$cw) {
                     }
                 } elseif ($item.Type -eq 'dropdown') {
                     $settingKey = $item.Key
-                    $dropdown = New-MainDropdown $cx $cy ($cw - 96) (Get-MainTerminalOptions "$value") "$value" ({ param($v) Save-MainSetting $settingKey $v }.GetNewClosure())
+                    $dropdown = New-MainDropdown $cx $cy ($cw - 96) (Get-UiTerminalOptions "$value") "$value" ({ param($v) Save-MainSetting $settingKey $v }.GetNewClosure())
                     $Panel.Controls.Add($dropdown)
                     $rescan = New-UiBtn 'Rescan' ($cx + $cw - 88) $cy 88 $dropdown.Height $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfBody $border $T.Back
                     $rescan.Add_Click({ Build-MainSettings $script:MSettingsPanel $script:MSettingsX $script:MSettingsW; Set-MainStatus 'Terminals scanned' })
@@ -678,14 +693,6 @@ function Add-MainSshFields($Dialog, [int]$X, [int]$Y, [int]$W, [bool]$WithUser, 
     [pscustomobject]@{ User = $boxUser; Port = $boxPort; Key = $boxKey; Forward = $tForward; Controls = $controls; Height = 172 }
 }
 
-# Checks the SSH inputs of the edit dialog; returns the problem as text, or $null when they are fine
-function Test-MainSshInput([string]$User, [string]$PortText, [string]$KeyFile) {
-    if ($User -match '[\s"@]') { return 'The SSH user cannot contain spaces, quotes or @.' }
-    if ($PortText -and ($PortText -notmatch '^\d{1,5}$' -or [int]$PortText -lt 1 -or [int]$PortText -gt 65535)) { return 'The SSH port must be a number from 1 to 65535.' }
-    if ($KeyFile -and -not (Test-Path -LiteralPath $KeyFile -PathType Leaf)) { return "The SSH key file was not found:`n$KeyFile" }
-    $null
-}
-
 function Show-UiEditDialog($Item) {
     $T = $script:MT
     $isHv = $Item -and $Item.Kind -eq 'hv'
@@ -791,7 +798,7 @@ function Show-UiEditDialog($Item) {
                 if (-not $problem -and $name -ne $Item.Name -and (Get-VM -Name $name -ErrorAction SilentlyContinue)) { $problem = "A VM named '$name' already exists." }
                 if (-not $problem -and $scriptPath -and -not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { $problem = "The pre-launch script was not found:`n$scriptPath" }
                 $sshUser = $sshBoxes.User.Text.Trim(); $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
-                if (-not $problem) { $problem = Test-MainSshInput $sshUser $sshPort $sshKey }
+                if (-not $problem) { $problem = Get-UiSshInputProblem $sshUser $sshPort $sshKey }
                 if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
                 if ($name -ne $Item.Name) {
                     try { Rename-VM -Name $Item.Name -NewName $name -ErrorAction Stop }
@@ -808,7 +815,7 @@ function Show-UiEditDialog($Item) {
             $drives = $boxDrives.Text.Trim()
             if (-not $problem -and $drives -match '[\r\n]') { $problem = 'The drives list must be one line.' }
             $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
-            if (-not $problem) { $problem = Test-MainSshInput '' $sshPort $sshKey }      # the user is shared with Remote Desktop, which allows spaces; it is checked when SSH connects
+            if (-not $problem) { $problem = Get-UiSshInputProblem "" $sshPort $sshKey }      # the user is shared with Remote Desktop, which allows spaces; it is checked when SSH connects
             if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
             $entry = [pscustomobject]@{
                 Name = $name; Address = $addr; User = $user

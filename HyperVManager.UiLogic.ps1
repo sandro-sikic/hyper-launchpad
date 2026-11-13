@@ -1,0 +1,166 @@
+# The logic behind the Hyper-V Manager window that needs no Windows Forms: the model the window shows, the buttons of
+# a row, saved connections and per-VM settings in config.json, and the progress text of background jobs. It lives
+# apart from the ui\ files so it can be unit tested (tests\UiLogic.Tests.ps1) like the core.
+# The state it uses is set by Initialize-Ui: $script:UiConfig (the config file) and $script:UiJobs (the running
+# background jobs, one per VM and action).
+
+function Get-UiEmptyText($Model, [string]$Group) {
+    if ($Group -eq 'hv') { if ($Model.Error) { 'Hyper-V is not available on this PC' } else { 'No virtual machines' } }
+    else { 'No connections yet. Use Create to add one.' }
+}
+
+# ---------- saved custom RDP connections (Connections section of config.json) ----------
+function Get-UiCustom { @((Read-HvmConfigFile $script:UiConfig).Connections) }
+
+function Save-UiCustom($Items) {
+    $list = @($Items)
+    Update-HvmConfigFile $script:UiConfig { param($data) $data.Connections = $list }.GetNewClosure()
+}
+
+function Remove-UiCustom($Item) {
+    Save-UiCustom @(Get-UiCustom | Where-Object { $_.Name -ne $Item.Name })
+}
+
+# ---------- model ----------
+
+# The latest progress message of the background jobs of a VM (for example "Waiting for 'vm' to boot and accept SSH..."),
+# or $null when they have said nothing yet. The messages are what the core logs with Write-HvmLog.
+function Get-UiJobStatus([string]$Name) {
+    foreach ($action in 'Ssh', 'On', 'Off') {
+        $job = $script:UiJobs["hv:${Name}:$action"]
+        if ($job -and $job.ChildJobs.Count) {
+            $last = @($job.ChildJobs[0].Information) | Select-Object -Last 1
+            if ($last) { return "$($last.MessageData)" }
+        }
+    }
+    $null
+}
+
+# Notes an error or warning in the log file next to the temp files, for what the window cannot show right away
+function Write-UiLog([string]$Message) {
+    try { Add-Content -LiteralPath (Join-Path $env:TEMP 'hvm-ui-error.log') -Value "$(Get-Date -Format s) $Message" -ErrorAction Stop } catch { }
+}
+
+function Get-UiModel {
+    $hv = @(); $err = $null
+    $file = Read-HvmConfigFile $script:UiConfig
+    # VMs the user hid (Hidden in their Vms entry of config.json); a VM without an entry, such as a new one, is shown
+    $hidden = @($file.Vms | Where-Object { $_.Hidden -eq $true } | ForEach-Object { "$($_.Name)" })
+    try {
+        $hv = @(Get-HvmVmList | ForEach-Object {
+            [pscustomobject]@{
+                Kind = 'hv'; Name = $_.Name; State = $_.State; Detail = $_.State; Hidden = ($hidden -contains $_.Name); Status = $null; Busy = $false; BusyOn = $false; BusySsh = $false; BusyOff = $false
+                Cpus = $_.Cpus; RamBytes = $_.RamBytes; CpuUsage = $_.CpuUsage; RamUsedBytes = $_.RamUsedBytes; RamDemandBytes = $_.RamDemandBytes
+            }
+        })
+    } catch { $err = $_.Exception.Message }
+    foreach ($i in $hv) {                       # one background job per VM and button, so Connect and SSH run independently
+        $i.BusyOn = $script:UiJobs.ContainsKey("hv:$($i.Name):On")
+        $i.BusySsh = $script:UiJobs.ContainsKey("hv:$($i.Name):Ssh")
+        $i.BusyOff = $script:UiJobs.ContainsKey("hv:$($i.Name):Off")
+        $i.Busy = $i.BusyOn -or $i.BusySsh -or $i.BusyOff
+        if ($i.Busy) { $i.Status = Get-UiJobStatus $i.Name }
+    }
+    $global = Get-HvmConfig $script:UiConfig        # the sharing options of a connection that has not set them yet follow the Settings page
+    $cu = @(@($file.Connections) | ForEach-Object {
+        [pscustomobject]@{
+            Kind = 'rdp'; Name = "$($_.Name)"; State = 'RDP/SSH'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
+            Port = $(if ($_.Port) { [int]$_.Port } else { 0 }); KeyFile = "$($_.KeyFile)"
+            Fullscreen = if ($null -ne $_.Fullscreen) { [bool]$_.Fullscreen } else { $true }
+            Multimon   = if ($null -ne $_.Multimon)   { [bool]$_.Multimon }   else { $true }
+            Clipboard  = if ($null -ne $_.Clipboard)  { [bool]$_.Clipboard }  else { $true }
+            Microphone = if ($null -ne $_.Microphone) { [bool]$_.Microphone } else { [bool]$global.RdpMicrophone }
+            Printers   = if ($null -ne $_.Printers)   { [bool]$_.Printers }   else { [bool]$global.RdpPrinters }
+            Smartcards = if ($null -ne $_.Smartcards) { [bool]$_.Smartcards } else { [bool]$global.RdpSmartcards }
+            Webauthn   = if ($null -ne $_.Webauthn)   { [bool]$_.Webauthn }   else { [bool]$global.RdpWebauthn }
+            Drives     = if ($null -ne $_.Drives)     { "$($_.Drives)" }      else { "$($global.RdpDrives)" }
+            ForwardAgent = if ($null -ne $_.ForwardAgent) { [bool]$_.ForwardAgent } else { [bool]$global.SshForwardAgent }
+        }
+    })
+    [pscustomobject]@{ HyperV = $hv; Custom = $cu; Error = $err }
+}
+
+function Get-UiSignature($Model) {
+    ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Hidden)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)|$($_.Status)" }) -join ';') + '#' +
+    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error
+}
+
+# The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect (RDP) + SSH + Edit (Edit also holds Delete)
+function Get-UiRowActions($Item) {
+    if ($Item.Kind -eq 'hv') {
+        $first = if ($Item.State -eq 'Running') { 'Connect' } else { 'Start' }
+        # Each button is disabled only by its own running job, so after Connect you can still SSH and the other way round.
+        # While the VM is still Off a pending start owns the boot (pre-launch script, GPU setup), so then both stay disabled.
+        # A saved or paused VM is resumed by Start, so it counts like an off one.
+        $booting = ($Item.State -in 'Off', 'Saved', 'Paused' -and ($Item.BusyOn -or $Item.BusySsh))
+        $usable = (($Item.State -in 'Off', 'Saved', 'Paused', 'Running') -and -not $Item.BusyOff -and -not $booting)
+        @(
+            @{ Key = 'on';  Text = $first; Enabled = ($usable -and -not $Item.BusyOn) },
+            @{ Key = 'ssh'; Text = 'SSH';  Enabled = ($usable -and -not $Item.BusySsh) },
+            @{ Key = 'off'; Text = 'Stop'; Enabled = ($Item.State -notin 'Off', 'Saved' -and -not $Item.BusyOff) },     # also while a Start / SSH is busy: Stop cancels it
+            @{ Key = 'edit'; Text = 'Edit'; Enabled = (-not $Item.Busy) }
+        )
+    } else {
+        @(
+            @{ Key = 'connect'; Text = 'Connect'; Enabled = $true },
+            @{ Key = 'ssh';     Text = 'SSH';     Enabled = $true },
+            @{ Key = 'edit';    Text = 'Edit';    Enabled = $true }
+        )
+    }
+}
+
+# ---------- per-VM settings (Vms section of config.json) ----------
+
+# Pre-launch script and GPU pass-through switch of a Hyper-V VM (defaults: no script, GPU on)
+function Get-UiVmSetting([string]$Name) { Get-HvmVmSettings $Name $script:UiConfig }
+
+# Saves the settings under the (possibly new) name and drops the entry of the old name
+function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [bool]$Gpu, [string]$SshUser = '', [int]$SshPort = 0, [string]$SshKeyFile = '', [bool]$SshForwardAgent = $false) {
+    $entry = [pscustomobject]@{ Name = $NewName; PreLaunchScript = $Script; Gpu = $Gpu; SshUser = $SshUser; SshPort = $SshPort; SshKeyFile = $SshKeyFile; SshForwardAgent = $SshForwardAgent }
+    Update-HvmConfigFile $script:UiConfig {
+        param($data)
+        $previous = @($data.Vms | Where-Object { $_.Name -eq $OldName })[0]      # a renamed VM stays hidden if it was hidden
+        if ($previous -and $previous.Hidden -eq $true) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $true }
+        $data.Vms = @(@($data.Vms | Where-Object { $_.Name -ne $OldName -and $_.Name -ne $NewName }) + $entry)
+    }.GetNewClosure()
+}
+
+# Hides or shows a Hyper-V VM in the list (kept in its Vms entry; no entry = shown)
+function Set-UiVmHidden([string]$Name, [bool]$Hidden) {
+    Update-HvmConfigFile $script:UiConfig {
+        param($data)
+        $entry = @($data.Vms | Where-Object { $_.Name -eq $Name })[0]
+        if ($entry) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $Hidden -Force }
+        else { $data.Vms = @(@($data.Vms) + [pscustomobject]@{ Name = $Name; Hidden = $Hidden }) }
+    }.GetNewClosure()
+}
+
+# ---------- settings page ----------
+
+# The terminals for the drop-down: Auto, every installed terminal, and (so the page shows what is really saved)
+# the saved one when it is not installed any more. Each option is @(value, caption).
+function Get-UiTerminalOptions([string]$Saved) {
+    $installed = @(Get-HvmTerminals)
+    $options = @()
+    $options += , @('auto', 'Auto')
+    foreach ($t in $installed) { $options += , @($t.Id, $t.Name) }
+    if ($Saved -and $Saved -ne 'auto' -and ($installed.Id -notcontains $Saved)) {
+        $name = @(Get-HvmTerminalCatalog | Where-Object { $_.Id -eq $Saved } | ForEach-Object { $_.Name })[0]
+        $options += , @($Saved, "$(if ($name) { $name } else { $Saved }) (not installed)")
+    }
+    , $options
+}
+
+# Whether a 'presets' setting shows its Custom text field: the Custom button was just clicked, or the saved value is
+# none of the presets. $Options are @(value, caption); the comparison ignores case.
+function Test-UiPresetCustom($Options, [string]$Value, [bool]$CustomChosen) {
+    $CustomChosen -or (@($Options | ForEach-Object { $_[0] }) -notcontains $Value)
+}
+
+# The problem with the SSH inputs of an edit dialog, or $null when they are fine: the core's rules for the user,
+# key path and port (no address here), plus that a key file has to exist.
+function Get-UiSshInputProblem([string]$User, [string]$PortText, [string]$KeyFile) {
+    $problem = Get-HvmSshInputProblem '' $User $KeyFile $PortText -SkipAddress
+    if (-not $problem -and $KeyFile -and -not (Test-Path -LiteralPath $KeyFile -PathType Leaf)) { return "The SSH key file was not found:`n$KeyFile" }
+    $problem
+}
