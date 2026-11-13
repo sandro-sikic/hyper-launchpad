@@ -428,7 +428,7 @@ function Get-UiRowActions($Item) {
         @(
             @{ Key = 'on';  Text = $first; Enabled = $usable },
             @{ Key = 'ssh'; Text = 'SSH';  Enabled = $usable },
-            @{ Key = 'off'; Text = 'Stop'; Enabled = (-not $Item.Busy -and $Item.State -ne 'Off') },
+            @{ Key = 'off'; Text = 'Stop'; Enabled = ($Item.State -ne 'Off') },     # also while a Start / SSH is busy: Stop cancels it
             @{ Key = 'edit'; Text = 'Edit'; Enabled = (-not $Item.Busy) }
         )
     } else {
@@ -444,8 +444,14 @@ function Get-UiRowActions($Item) {
 
 function Start-UiJob($Item, [string]$Action) {
     $key = "hv:$($Item.Name)"
-    if ($script:UiJobs.ContainsKey($key)) { return }
-    $script:UiJobs[$key] = Start-Job -ArgumentList $script:UiRoot, $Item.Name, $Action, $script:UiConfig -ScriptBlock {
+    if ($script:UiJobs.ContainsKey($key)) {
+        $running = $script:UiJobs[$key]
+        if ($Action -ne 'Off' -or $running.HvmAction -eq 'Off') { return }
+        # Stop while a Start / SSH is still waiting for the VM: cancel that job first so it cannot open a session afterwards
+        Stop-Job $running; Remove-Job $running -Force
+        $script:UiJobs.Remove($key)
+    }
+    $job = Start-Job -ArgumentList $script:UiRoot, $Item.Name, $Action, $script:UiConfig -ScriptBlock {
         param($root, $name, $action, $configFile)
         . (Join-Path $root 'HyperVManager.Platform.ps1')
         . (Join-Path $root 'HyperVManager.Core.ps1')
@@ -454,6 +460,8 @@ function Start-UiJob($Item, [string]$Action) {
         elseif ($action -eq 'Ssh') { Start-HvmVm $name (Get-HvmConfig $configFile) 'ssh' }    # same start, but attach over SSH
         else { Stop-HvmVm $name }
     }
+    Add-Member -InputObject $job -NotePropertyName HvmAction -NotePropertyValue $Action
+    $script:UiJobs[$key] = $job
 }
 function Update-UiJobs {
     foreach ($key in @($script:UiJobs.Keys)) {
