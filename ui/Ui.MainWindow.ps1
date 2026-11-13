@@ -234,11 +234,13 @@ function Render($m) {
 
 $script:MSettingFields = @()
 $script:MSettingChoices = @{}
+$script:MPresetCustom = @{}      # setting key -> $true while its "Custom" button is chosen and the text field is shown
 
-# What the page shows. Type: toggle | text | number (Min/Max) | choice (Options = value, caption).
+# What the page shows. Type: toggle | text | number (Min/Max) | choice (Options = value, caption) | dropdown |
+# presets (Options = value, caption buttons plus a Custom button that shows a text field; the value is saved as text).
 $script:MSettingGroups = @(
     @{ Title = 'GPU pass-through'; Items = @(
-        @{ Key = 'GpuFilter'; Type = 'text'; Label = 'GPU name filter'; Desc = 'Only host GPUs whose name contains this text are shared with the VMs, for example NVIDIA. Leave empty to use every GPU.' },
+        @{ Key = 'GpuFilter'; Type = 'presets'; Label = 'Graphics card'; Desc = 'Only host GPUs whose name contains this text are shared with the VMs. Pick your GPU maker, or Custom to type part of the GPU name (for example RTX 4070). Leave the Custom field empty to use every GPU.'; Options = @(@('NVIDIA', 'NVIDIA'), @('AMD', 'AMD'), @('Intel', 'Intel')) },
         @{ Key = 'SetupGpuAdapter'; Type = 'toggle'; Label = 'Add the GPU adapter automatically'; Desc = 'If a VM has no GPU partition yet, add and configure one before it starts.' },
         @{ Key = 'CleanOldDrivers'; Type = 'toggle'; Label = 'Remove old drivers first'; Desc = 'Wipe the GPU drivers copied earlier into the VM before copying the current ones.' }
     ) },
@@ -400,6 +402,17 @@ function Select-MainChoice([string]$Key, [string]$Value) {
     foreach ($button in $script:MSettingChoices[$Key]) { Set-MainChoiceLook $button ($button.Tag.Value -eq $Value) }
 }
 
+# A preset button of a 'presets' setting: a preset saves its value, Custom only shows the text field (the saved value
+# stays as it is until something is typed). The page is rebuilt to show or hide the field, keeping the scroll position.
+function Select-MainPreset([string]$Key, [string]$Value, [bool]$Custom) {
+    Save-MainPendingFields
+    $scroll = -$script:MSettingsPanel.AutoScrollPosition.Y
+    $script:MPresetCustom[$Key] = $Custom
+    if (-not $Custom) { Save-MainSetting $Key $Value }
+    Build-MainSettings $script:MSettingsPanel $script:MSettingsX $script:MSettingsW
+    $script:MSettingsPanel.AutoScrollPosition = New-Object System.Drawing.Point(0, $scroll)
+}
+
 function Reset-MainSettings {
     $answer = [System.Windows.Forms.MessageBox]::Show('Reset all settings on this page to their defaults?', 'Hyper-V Manager', 'YesNo', 'Question')
     if ($answer -eq 'Yes') { Restore-MainDefaults }
@@ -410,6 +423,7 @@ function Restore-MainDefaults {
     $keys = @($script:MSettingGroups | ForEach-Object { $_.Items } | ForEach-Object { $_.Key })
     try {
         Update-HvmConfigFile $script:UiConfig { param($data) foreach ($k in $keys) { $data.Settings[$k] = $defaults[$k] } }.GetNewClosure()
+        $script:MPresetCustom = @{}
         Build-MainSettings $script:MSettingsPanel $script:MSettingsX $script:MSettingsW
         Set-MainStatus 'Defaults restored'
     } catch { Set-MainStatus "Could not reset: $($_.Exception.Message)" $true }
@@ -474,6 +488,28 @@ function Build-MainSettings($Panel, [int]$cx, [int]$cw) {
                     }
                     $script:MSettingChoices[$item.Key] = $buttons
                     $cy += 34 + 16
+                } elseif ($item.Type -eq 'presets') {
+                    # a saved value that matches no preset (or Custom just clicked) means Custom
+                    $isCustom = [bool]$script:MPresetCustom[$item.Key] -or (@($item.Options | ForEach-Object { $_[0] }) -notcontains "$value")
+                    $all = @($item.Options) + , @('', 'Custom')
+                    $gap = 6; $bw = [int](($cw - $gap * ($all.Count - 1)) / $all.Count)
+                    $i = 0
+                    foreach ($option in $all) {
+                        $b = New-UiBtn $option[1] ($cx + $i * ($bw + $gap)) $cy $bw 34 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfBody $null $T.Back
+                        $b.Tag = @{ Key = $item.Key; Value = $option[0]; Custom = ($option[1] -eq 'Custom') }
+                        $b.Add_Click({ Select-MainPreset $this.Tag.Key $this.Tag.Value $this.Tag.Custom })
+                        Set-MainChoiceLook $b $(if ($option[1] -eq 'Custom') { $isCustom } else { (-not $isCustom) -and ($option[0] -eq $value) })
+                        $Panel.Controls.Add($b); $i++
+                    }
+                    $cy += 34 + 16
+                    if ($isCustom) {
+                        $field = New-MainField $cx $cy $cw "$value"
+                        $field.Tag = @{ Key = $item.Key; Type = 'text' }
+                        $field.Inner.Add_Leave({ Save-MainField $this.Parent })
+                        $field.Inner.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Enter') { $e.SuppressKeyPress = $true; Save-MainField $s.Parent; $s.SelectAll() } })
+                        $Panel.Controls.Add($field); $script:MSettingFields += $field
+                        $cy += 36 + 16
+                    }
                 } elseif ($item.Type -eq 'dropdown') {
                     $settingKey = $item.Key
                     $dropdown = New-MainDropdown $cx $cy ($cw - 96) (Get-MainTerminalOptions "$value") "$value" ({ param($v) Save-MainSetting $settingKey $v }.GetNewClosure())
@@ -519,7 +555,7 @@ function Show-MainSettings {
     try { [void]$d.ShowDialog($script:UiForm) }
     finally {
         Save-MainPendingFields                     # a field typed in but not left yet
-        $script:MSettingFields = @(); $script:MSettingChoices = @{}; $script:MStatus = $null
+        $script:MSettingFields = @(); $script:MSettingChoices = @{}; $script:MPresetCustom = @{}; $script:MStatus = $null
         $d.Dispose()
     }
 }
