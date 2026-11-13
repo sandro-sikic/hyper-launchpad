@@ -209,7 +209,8 @@ function Update-Live($m) {
         }
     }
 }
-# The window is always half as tall as the screen it is on (title bar included); a longer list scrolls inside it
+# The window starts half as tall as the screen it is on (title bar included); the user can drag the height from there,
+# and a longer list scrolls inside it
 function Get-MainClientHeight {
     $form = $script:UiForm
     $screen = [System.Windows.Forms.Screen]::FromControl($form).Bounds.Height
@@ -289,11 +290,14 @@ function Render($m) {
     }
     # A list taller than the window scrolls vertically, and the scroll bar takes some of the width. Narrow the cards
     # then (and widen them again once it fits) so the panel never needs a horizontal scroll bar.
-    $h = Get-MainClientHeight
+    if (-not $script:MHeightSet) {          # the starting height is set once: after that it belongs to the user
+        $script:MHeightSet = $true
+        $script:UiForm.ClientSize = New-Object System.Drawing.Size($script:UiForm.ClientSize.Width, (Get-MainClientHeight))
+    }
+    $h = $script:UiForm.ClientSize.Height
     $needsScroll = ($y + 4) -gt $h
     $fit = $script:UiForm.ClientSize.Width - 2 * $X - $(if ($needsScroll) { [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth } else { 0 })
     if ($script:MW -ne $fit) { $script:MW = $fit; Render $m; return }
-    if ($script:UiForm.ClientSize.Height -ne $h) { $script:UiForm.ClientSize = New-Object System.Drawing.Size($script:UiForm.ClientSize.Width, $h) }
     Move-MainWindowOnScreen
 }
 
@@ -1008,7 +1012,11 @@ function Start-MainWindow($Theme, [string]$ScriptPath, [string]$ConfigFile, [str
     if (-not $Shot) { Assert-UiAdmin $ScriptPath $ConfigFile }
     Initialize-MainWindow $T $ConfigFile
     $form = New-UiForm $(if ($T.Title) { $T.Title } else { 'Hyper-V' }) 360 300 $T.Back $script:MfBody
-    $form.FormBorderStyle = 'FixedSingle'; $form.MaximizeBox = $false
+    $form.FormBorderStyle = 'Sizable'; $form.MaximizeBox = $false
+    # only the height can be dragged: the width is locked once the window has its real size (frame included)
+    $form.Add_Load({ param($s, $e) $s.MinimumSize = New-Object System.Drawing.Size($s.Width, 220); $s.MaximumSize = New-Object System.Drawing.Size($s.Width, 10000) })
+    # a taller or shorter window may need (or no longer need) the scroll bar, which changes the width of the cards
+    $form.Add_ResizeEnd({ Update-Ui -Force })
     Set-MainChrome $form
     $panel = New-Object System.Windows.Forms.Panel
     $panel.Dock = 'Fill'; $panel.AutoScroll = $true; $panel.BackColor = $T.Back
