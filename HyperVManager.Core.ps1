@@ -13,6 +13,9 @@
 
 $script:HvmConfigVersion = 1
 
+# What a host name or IP address may look like (letters, digits, dots, dashes, colons and brackets for IPv6)
+$script:HvmHostPattern = '^[A-Za-z0-9._:\[\]-]+$'
+
 # Where config.json lives: next to the scripts, or in ProgramData when the scripts are installed under Program Files
 function Get-HvmConfigPath([string]$Root = $PSScriptRoot) {
     $programFiles = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
@@ -615,7 +618,7 @@ function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$Ke
 # plain characters are accepted. An empty user, key or port is fine (optional); -SkipAddress is for the VM dialog,
 # which has no address of its own. $PortText is the port as typed.
 function Get-HvmSshInputProblem([string]$Address, [string]$User, [string]$KeyFile, [string]$PortText = '', [switch]$SkipAddress) {
-    if (-not $SkipAddress -and $Address -notmatch '^[A-Za-z0-9._:\[\]-]+$') { return "'$Address' is not a valid host name or IP address for SSH." }
+    if (-not $SkipAddress -and $Address -notmatch $script:HvmHostPattern) { return "'$Address' is not a valid host name or IP address for SSH." }
     if ($User -and $User -notmatch '^[A-Za-z0-9._\\-]+$') { return "The SSH user name '$User' can only contain letters, digits, dots, dashes, underscores and backslashes." }
     if ($KeyFile -match '[%";\r\n]') { return 'The SSH key file path cannot contain %, " or ; characters.' }
     if ($PortText -and ($PortText -notmatch '^\d{1,5}$' -or [int]$PortText -lt 1 -or [int]$PortText -gt 65535)) { return 'The SSH port must be a number from 1 to 65535.' }

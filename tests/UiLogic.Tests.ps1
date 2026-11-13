@@ -302,4 +302,66 @@ Describe 'Get-UiSshInputProblem' {
         Get-UiSshInputProblem '' '' 'C:\a;b' | Should -BeLike '*key file path*'
     }
 }
+
+Describe 'Get-UiNameProblem' {
+    It 'asks for a name, on one line, of up to 100 characters' {
+        Get-UiNameProblem '' | Should -Be 'Enter a name.'
+        Get-UiNameProblem ('a' + [char]10 + 'b') | Should -BeLike '*one line*'
+        Get-UiNameProblem ('x' * 101) | Should -BeLike '*up to 100 characters*'
+        Get-UiNameProblem ('x' * 100) | Should -BeNullOrEmpty
+        Get-UiNameProblem 'My VM' | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-UiVmProblem' {
+    BeforeAll {
+        Set-Item -Path 'function:global:Get-VM' -Value ([scriptblock]::Create('')) -Force
+        $script:pre = Join-Path $TestDrive 'pre.ps1'; Set-Content $script:pre 'exit 0'
+    }
+    It 'is null for a VM that keeps its name, with no script or a script that exists' {
+        Mock Get-VM { $null }
+        Get-UiVmProblem 'vm' 'vm' '' | Should -BeNullOrEmpty
+        Get-UiVmProblem 'vm' 'vm' $script:pre | Should -BeNullOrEmpty
+    }
+    It 'refuses a bad name before anything else' {
+        Get-UiVmProblem '' 'vm' 'C:\missing.ps1' | Should -Be 'Enter a name.'
+    }
+    It 'refuses a new name that another VM already has, but not the current one' {
+        Mock Get-VM { [pscustomobject]@{ Name = 'taken' } }
+        Get-UiVmProblem 'taken' 'vm' '' | Should -BeLike "*'taken' already exists*"
+        Get-UiVmProblem 'vm' 'vm' '' | Should -BeNullOrEmpty
+    }
+    It 'accepts a new name that is free' {
+        Mock Get-VM { $null }
+        Get-UiVmProblem 'free' 'vm' '' | Should -BeNullOrEmpty
+    }
+    It 'refuses a pre-launch script that does not exist' {
+        Mock Get-VM { $null }
+        Get-UiVmProblem 'vm' 'vm' (Join-Path $TestDrive 'nope.ps1') | Should -BeLike '*pre-launch script was not found*'
+    }
+}
+
+Describe 'Get-UiConnectionProblem' {
+    BeforeAll { $script:saved = @([pscustomobject]@{ Name = 'one' }, [pscustomobject]@{ Name = 'two' }) }
+    It 'is null for good input, for a new connection and for one that keeps its name' {
+        Get-UiConnectionProblem 'new' 'host.example.com' 'bob' 'C:;D:' $script:saved '' | Should -BeNullOrEmpty
+        Get-UiConnectionProblem 'one' '10.0.0.5' '' '' $script:saved 'one' | Should -BeNullOrEmpty
+        Get-UiConnectionProblem 'x' '[::1]' '' '' @() '' | Should -BeNullOrEmpty
+    }
+    It 'refuses a bad name' {
+        Get-UiConnectionProblem '' 'h' '' '' $script:saved '' | Should -Be 'Enter a name.'
+    }
+    It 'refuses a name that another connection has' {
+        Get-UiConnectionProblem 'two' 'h' '' '' $script:saved 'one' | Should -BeLike "*'two' already exists*"
+        Get-UiConnectionProblem 'two' 'h' '' '' $script:saved '' | Should -BeLike '*already exists*'
+    }
+    It 'refuses a bad address' {
+        Get-UiConnectionProblem 'n' 'bad host' '' '' $script:saved '' | Should -BeLike '*host name or IP address*'
+        Get-UiConnectionProblem 'n' '' '' '' $script:saved '' | Should -BeLike '*host name or IP address*'
+    }
+    It 'refuses a user or a drives list over several lines' {
+        Get-UiConnectionProblem 'n' 'h' ('a' + [char]10 + 'b') '' $script:saved '' | Should -BeLike '*user name must be one line*'
+        Get-UiConnectionProblem 'n' 'h' '' ('C:' + [char]10 + 'D:') $script:saved '' | Should -BeLike '*drives list must be one line*'
+    }
+}
 }

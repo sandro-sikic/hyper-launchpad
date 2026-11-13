@@ -164,3 +164,34 @@ function Get-UiSshInputProblem([string]$User, [string]$PortText, [string]$KeyFil
     if (-not $problem -and $KeyFile -and -not (Test-Path -LiteralPath $KeyFile -PathType Leaf)) { return "The SSH key file was not found:`n$KeyFile" }
     $problem
 }
+
+# ---------- the edit dialogs ----------
+
+# The problem with a name typed into an edit dialog, or $null
+function Get-UiNameProblem([string]$Name) {
+    if (-not $Name) { return 'Enter a name.' }
+    if ($Name -match '[\r\n]' -or $Name.Length -gt 100) { return 'The name must be one line, up to 100 characters.' }
+    $null
+}
+
+# The problem with what was typed into the dialog of a Hyper-V VM, or $null. $OriginalName is the VM's current name
+# (renaming to a name another VM already has is refused).
+function Get-UiVmProblem([string]$Name, [string]$OriginalName, [string]$ScriptPath) {
+    $problem = Get-UiNameProblem $Name
+    if ($problem) { return $problem }
+    if ($Name -ne $OriginalName -and (Get-VM -Name $Name -ErrorAction SilentlyContinue)) { return "A VM named '$Name' already exists." }
+    if ($ScriptPath -and -not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) { return "The pre-launch script was not found:`n$ScriptPath" }
+    $null
+}
+
+# The problem with what was typed into the dialog of a saved connection, or $null. $Existing are the saved
+# connections; $OriginalName is the name of the one being edited ('' for a new one).
+function Get-UiConnectionProblem([string]$Name, [string]$Address, [string]$User, [string]$Drives, $Existing, [string]$OriginalName) {
+    $problem = Get-UiNameProblem $Name
+    if ($problem) { return $problem }
+    if (@($Existing | Where-Object { $_.Name -eq $Name -and $_.Name -ne $OriginalName }).Count) { return "A connection named '$Name' already exists." }
+    if ($Address -notmatch $script:HvmHostPattern) { return 'Enter a host name or IP address (letters, digits, dots, dashes, colons).' }
+    if ($User -match '[\r\n]') { return 'The user name must be one line.' }
+    if ($Drives -match '[\r\n]') { return 'The drives list must be one line.' }
+    $null
+}

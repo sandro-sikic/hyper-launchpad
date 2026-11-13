@@ -456,7 +456,7 @@ function Invoke-MainRemoveSigningCert {
 function Get-MainInstallNote {
     $s = Get-HvmInstallStatus
     if ($s.ScriptsSafe -and $s.ConfigSafe) { return 'This copy and its settings file can only be changed by administrators.' }
-    "This copy ($($s.Root)) or its settings file can be changed without administrator rights, and this app runs them as administrator. To protect them, install it with tools\Install-HyperVManager.ps1."
+    'This copy or its settings file can be changed without administrator rights, and this app runs them as administrator. To protect them, install it with tools\Install-HyperVManager.ps1.'
 }
 
 # A preset button of a 'presets' setting: a preset saves its value, Custom only shows the text field (the saved value
@@ -466,7 +466,7 @@ function Select-MainPreset([string]$Key, [string]$Value, [bool]$Custom) {
     $scroll = -$script:MSettingsPanel.AutoScrollPosition.Y
     $script:MPresetCustom[$Key] = $Custom
     if (-not $Custom) { Save-MainSetting $Key $Value }
-    Build-MainSettings $script:MSettingsPanel $script:MSettingsX $script:MSettingsW
+    Update-MainSettingsPage $script:MSettingsPanel $script:MSettingsX $script:MSettingsW
     $script:MSettingsPanel.AutoScrollPosition = New-Object System.Drawing.Point(0, $scroll)
 }
 
@@ -481,13 +481,13 @@ function Restore-MainDefaults {
     try {
         Update-HvmConfigFile $script:UiConfig { param($data) foreach ($k in $keys) { $data.Settings[$k] = $defaults[$k] } }.GetNewClosure()
         $script:MPresetCustom = @{}
-        Build-MainSettings $script:MSettingsPanel $script:MSettingsX $script:MSettingsW
+        Update-MainSettingsPage $script:MSettingsPanel $script:MSettingsX $script:MSettingsW
         Set-MainStatus 'Defaults restored'
     } catch { Set-MainStatus "Could not reset: $($_.Exception.Message)" $true }
 }
 
 # Fills a panel with the settings: a short note, status + reset, then every group. $cx / $cw = left edge and width.
-function Build-MainSettings($Panel, [int]$cx, [int]$cw) {
+function Update-MainSettingsPage($Panel, [int]$cx, [int]$cw) {
     $T = $script:MT
     Clear-UiPanel $Panel
     $Panel.SuspendLayout()
@@ -581,7 +581,7 @@ function Build-MainSettings($Panel, [int]$cx, [int]$cw) {
                     $dropdown = New-MainDropdown $cx $cy ($cw - 96) (Get-UiTerminalOptions "$value") "$value" ({ param($v) Save-MainSetting $settingKey $v }.GetNewClosure())
                     $Panel.Controls.Add($dropdown)
                     $rescan = New-UiBtn 'Rescan' ($cx + $cw - 88) $cy 88 $dropdown.Height $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfBody $border $T.Back
-                    $rescan.Add_Click({ Build-MainSettings $script:MSettingsPanel $script:MSettingsX $script:MSettingsW; Set-MainStatus 'Terminals scanned' })
+                    $rescan.Add_Click({ Update-MainSettingsPage $script:MSettingsPanel $script:MSettingsX $script:MSettingsW; Set-MainStatus 'Terminals scanned' })
                     $Panel.Controls.Add($rescan)
                     $cy += $dropdown.Height + 16
                 } else {
@@ -618,7 +618,7 @@ function Show-MainSettings {
     $d.Controls.Add($panel)
     # 22 px margins; the right one also leaves room for the scroll bar
     $script:MSettingsPanel = $panel; $script:MSettingsX = 22; $script:MSettingsW = 318
-    Build-MainSettings $panel 22 318
+    Update-MainSettingsPage $panel 22 318
     try { [void]$d.ShowDialog($script:UiForm) }
     finally {
         Save-MainPendingFields                     # a field typed in but not left yet
@@ -626,7 +626,7 @@ function Show-MainSettings {
         $d.Dispose()
     }
 }
-# ---------- edit / create dialog ----------
+# ---------- form controls of the edit dialogs ----------
 
 function New-MainField([int]$X, [int]$Y, [int]$W, [string]$Text) {
     $T = $script:MT
@@ -693,129 +693,158 @@ function Add-MainSshFields($Dialog, [int]$X, [int]$Y, [int]$W, [bool]$WithUser, 
     [pscustomobject]@{ User = $boxUser; Port = $boxPort; Key = $boxKey; Forward = $tForward; Controls = $controls; Height = 172 }
 }
 
-function Show-UiEditDialog($Item) {
-    $T = $script:MT
-    $isHv = $Item -and $Item.Kind -eq 'hv'
-    $isNew = -not $Item
-    $x = 22; $w = 336
+# ---------- the edit dialogs ----------
+# One dialog for a Hyper-V VM (Show-UiVmDialog) and one for a saved connection (Show-UiConnectionDialog), built from
+# the same parts. What may be typed in is checked by the functions of HyperVManager.UiLogic.ps1.
 
+# Metrics shared by the dialogs: left edge, width, height of a captioned field, of a toggle row, and the space
+# above and below a divider line
+$script:MDlg = @{ X = 22; W = 336; Field = 70; Toggle = 36; Pad = 18 }
+
+function New-MainDialogForm([string]$Title) {
+    $T = $script:MT
     $d = New-Object System.Windows.Forms.Form
-    $d.Text = if ($isNew) { 'New connection' } else { "Edit $($Item.Name)" }
+    $d.Text = $Title
     $d.FormBorderStyle = 'FixedDialog'; $d.MaximizeBox = $false; $d.MinimizeBox = $false; $d.ShowInTaskbar = $false
     $d.StartPosition = 'CenterParent'; $d.BackColor = $T.Back; $d.ForeColor = $T.Text; $d.Font = $script:MfBody
     Set-MainChrome $d
+    $d
+}
 
-    $y = 20
-    $caption = {
-        param($text)
-        $label = if ($T.HeaderCaps) { $text.ToUpper() } else { $text }
-        $d.Controls.Add((New-UiLabel $label $x $y $w 18 $(if ($T.HeaderCaps) { $script:MfCaps } else { $script:MfLabel }) $T.Muted $T.Back))
-    }
-    $line = { $d.Controls.Add((New-UiLine $x $y $w $T.Border)) }
+function Add-MainCaption($Dialog, [string]$Text, [int]$Y) {
+    $T = $script:MT
+    $label = if ($T.HeaderCaps) { $Text.ToUpper() } else { $Text }
+    $Dialog.Controls.Add((New-UiLabel $label $script:MDlg.X $Y $script:MDlg.W 18 $(if ($T.HeaderCaps) { $script:MfCaps } else { $script:MfLabel }) $T.Muted $T.Back))
+}
 
-    & $caption 'Name'
-    $boxName = New-MainField $x ($y + 22) $w $(if ($isNew) { '' } else { $Item.Name }); $d.Controls.Add($boxName)
-    $y += 70
+function Add-MainDivider($Dialog, [int]$Y) {
+    $Dialog.Controls.Add((New-UiLine $script:MDlg.X $Y $script:MDlg.W $script:MT.Border))
+}
 
-    if ($isHv) {
-        $s = Get-UiVmSetting $Item.Name
-        & $caption 'Pre-launch script'
-        $boxScript = New-MainField $x ($y + 22) ($w - 92) $s.PreLaunchScript; $d.Controls.Add($boxScript)
-        $browse = New-UiBtn 'Browse' ($x + $w - 84) ($y + 22) 84 36 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfBody $(if ($T.Outline) { $T.Border } else { $null }) $T.Back
-        $browse.Add_Click({
-            $ofd = New-Object System.Windows.Forms.OpenFileDialog
-            $ofd.Filter = 'Scripts (*.ps1;*.bat;*.cmd)|*.ps1;*.bat;*.cmd|All files (*.*)|*.*'
-            if ($ofd.ShowDialog() -eq 'OK') { $boxScript.Text = $ofd.FileName }
+# A caption with a text field below it; returns the field
+function Add-MainTextRow($Dialog, [string]$Caption, [string]$Text, [int]$Y) {
+    Add-MainCaption $Dialog $Caption $Y
+    $box = New-MainField $script:MDlg.X ($Y + 22) $script:MDlg.W $Text
+    $Dialog.Controls.Add($box)
+    $box
+}
+
+# Two toggles side by side; returns the left one and the right one
+function Add-MainTogglePair($Dialog, [string]$LeftText, $Left, [string]$RightText, $Right, [int]$Y) {
+    $half = [int](($script:MDlg.W - 8) / 2)
+    $a = New-MainToggle $LeftText $script:MDlg.X $Y $half ([bool]$Left)         # a value a saved entry does not have counts as off
+    $b = New-MainToggle $RightText ($script:MDlg.X + $script:MDlg.W - $half) $Y $half ([bool]$Right)
+    $Dialog.Controls.Add($a); $Dialog.Controls.Add($b)
+    $a, $b
+}
+
+# The Cancel and Save buttons (and Delete, when asked) at height $Y, the size of the dialog, and the cursor at the end
+# of the name. The Delete button asks first; when confirmed it closes the dialog with Tag = 'delete'.
+function Complete-MainDialog($Dialog, $NameBox, [int]$Y, [string]$OkText, [string]$DeleteQuestion = '') {
+    $T = $script:MT; $x = $script:MDlg.X; $w = $script:MDlg.W
+    $outline = if ($T.Outline) { $T.Border } else { $null }
+    if ($DeleteQuestion) {
+        $del = New-UiBtn 'Delete' $x $Y 100 38 $T.Surface2 $T.Warn $T.RadiusBtn $true $script:MfButton $outline $T.Back
+        $del.Add_Click({
+            if ([System.Windows.Forms.MessageBox]::Show($Dialog, $DeleteQuestion, $Dialog.Text, 'YesNo', 'Question') -eq 'Yes') {
+                $Dialog.Tag = 'delete'; $Dialog.DialogResult = 'OK'; $Dialog.Close()
+            }
         }.GetNewClosure())
-        $d.Controls.Add($browse)
-        $d.Controls.Add((New-UiLabel 'Runs as administrator before the VM boots and gets the VM name as its argument. If it fails, the VM is not started. Leave empty for none.' $x ($y + 62) $w 50 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
-        $y += 122
-        & $line; $y += 18
-        $tGpu = New-MainToggle 'Enable GPU pass-through' $x $y $w $s.Gpu; $d.Controls.Add($tGpu)
-        $d.Controls.Add((New-UiLabel 'On: adds a GPU partition and copies the host GPU drivers into the VM before each start. Off: removes the partition and leaves the drivers alone.' ($x + 46) ($y + 30) ($w - 46) 52 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
-        $y += 98
-        & $line; $y += 18
-        $forward = if ($null -ne $s.SshForwardAgent) { [bool]$s.SshForwardAgent } else { [bool](Get-HvmConfig $script:UiConfig).SshForwardAgent }
-        $sshBoxes = Add-MainSshFields $d $x $y $w $true $s.SshUser $s.SshPort $s.SshKeyFile $forward
-        $d.Controls.Add((New-UiLabel 'Used by the SSH button. Empty fields fall back to the SSH settings in Settings.' $x ($y + 172) $w 36 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
-        $y += $sshBoxes.Height + 44
-    } else {
-        $rdp = if ($isNew) { $null } else { $Item }
-        & $caption 'Address (host name or IP)'
-        $boxAddr = New-MainField $x ($y + 22) $w $(if ($rdp) { $rdp.Address } else { '' }); $d.Controls.Add($boxAddr); $y += 70
-        & $caption 'User (optional)'
-        $boxUser = New-MainField $x ($y + 22) $w $(if ($rdp) { $rdp.User } else { '' }); $d.Controls.Add($boxUser); $y += 70
-        & $line; $y += 18
-        # a new connection starts from the Settings page values; a saved one already carries its own (see Get-UiModel)
-        $g = Get-HvmConfig $script:UiConfig
-        $half = [int](($w - 8) / 2); $x2 = $x + $w - $half
-        $tFull = New-MainToggle 'Full screen' $x $y $half $(if ($rdp) { [bool]$rdp.Fullscreen } else { $true }); $d.Controls.Add($tFull)
-        $tMulti = New-MainToggle 'All monitors' $x2 $y $half $(if ($rdp) { [bool]$rdp.Multimon } else { $true }); $d.Controls.Add($tMulti); $y += 36
-        & $line; $y += 18
-        & $caption 'Share with the remote computer'; $y += 28
-        $tClip = New-MainToggle 'Clipboard' $x $y $half $(if ($rdp) { [bool]$rdp.Clipboard } else { $true }); $d.Controls.Add($tClip)
-        $tMic = New-MainToggle 'Microphone' $x2 $y $half $(if ($rdp) { [bool]$rdp.Microphone } else { [bool]$g.RdpMicrophone }); $d.Controls.Add($tMic); $y += 36
-        $tPrint = New-MainToggle 'Printers' $x $y $half $(if ($rdp) { [bool]$rdp.Printers } else { [bool]$g.RdpPrinters }); $d.Controls.Add($tPrint)
-        $tCards = New-MainToggle 'Smart cards' $x2 $y $half $(if ($rdp) { [bool]$rdp.Smartcards } else { [bool]$g.RdpSmartcards }); $d.Controls.Add($tCards); $y += 36
-        $tKeys = New-MainToggle 'Security keys' $x $y $half $(if ($rdp) { [bool]$rdp.Webauthn } else { [bool]$g.RdpWebauthn }); $d.Controls.Add($tKeys); $y += 44
-        & $caption 'Drives to share (for example C:;D:)'
-        $boxDrives = New-MainField $x ($y + 22) $w $(if ($rdp) { $rdp.Drives } else { "$($g.RdpDrives)" }); $d.Controls.Add($boxDrives); $y += 70
-        & $line; $y += 18
-        $sshBoxes = Add-MainSshFields $d $x $y $w $false '' $(if ($rdp) { [int]$rdp.Port } else { 0 }) $(if ($rdp) { $rdp.KeyFile } else { '' }) $(if ($rdp) { [bool]$rdp.ForwardAgent } else { [bool]$g.SshForwardAgent })
-        $y += $sshBoxes.Height + 8
+        $Dialog.Controls.Add($del)
     }
+    $save = New-UiBtn $OkText ($x + $w - 100) $Y 100 38 $T.Accent $T.AccentFg $T.RadiusBtn $true $script:MfButton $null $T.Back
+    $save.Add_Click({ $Dialog.DialogResult = 'OK'; $Dialog.Close() }.GetNewClosure())
+    $cancel = New-UiBtn 'Cancel' ($x + $w - 100 - 10 - 100) $Y 100 38 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfButton $outline $T.Back
+    $cancel.Add_Click({ $Dialog.DialogResult = 'Cancel'; $Dialog.Close() }.GetNewClosure())
+    $Dialog.Controls.Add($cancel); $Dialog.Controls.Add($save)
+    $Dialog.ClientSize = New-Object System.Drawing.Size(380, ($Y + 38 + 22))
+    $Dialog.Add_Shown({ $NameBox.Inner.SelectionStart = $NameBox.Inner.Text.Length; $NameBox.Inner.SelectionLength = 0 }.GetNewClosure())
+}
 
-    if (-not $isNew) {
-        # Delete lives here instead of on the card: only a saved custom connection can be deleted (VMs are managed by Hyper-V)
-        if (-not $isHv) {
-            $del = New-UiBtn 'Delete' $x $y 100 38 $T.Surface2 $T.Warn $T.RadiusBtn $true $script:MfButton $(if ($T.Outline) { $T.Border } else { $null }) $T.Back
-            $del.Add_Click({
-                if ([System.Windows.Forms.MessageBox]::Show($d, "Delete the connection '$($Item.Name)'?", $d.Text, 'YesNo', 'Question') -eq 'Yes') {
-                    $d.Tag = 'delete'; $d.DialogResult = 'OK'; $d.Close()
-                }
-            }.GetNewClosure())
-            $d.Controls.Add($del)
+# The dialog of a Hyper-V VM: name, pre-launch script, GPU pass-through and the SSH login
+function Show-UiVmDialog($Item) {
+    $T = $script:MT; $x = $script:MDlg.X; $w = $script:MDlg.W; $row = $script:MDlg.Field; $pad = $script:MDlg.Pad
+    $d = New-MainDialogForm "Edit $($Item.Name)"
+    $s = Get-UiVmSetting $Item.Name
+    $y = 20
+    $boxName = Add-MainTextRow $d 'Name' $Item.Name $y; $y += $row
+
+    Add-MainCaption $d 'Pre-launch script' $y
+    $boxScript = New-MainField $x ($y + 22) ($w - 92) $s.PreLaunchScript; $d.Controls.Add($boxScript)
+    $browse = New-UiBtn 'Browse' ($x + $w - 84) ($y + 22) 84 36 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfBody $(if ($T.Outline) { $T.Border } else { $null }) $T.Back
+    $browse.Add_Click({
+        $ofd = New-Object System.Windows.Forms.OpenFileDialog
+        $ofd.Filter = 'Scripts (*.ps1;*.bat;*.cmd)|*.ps1;*.bat;*.cmd|All files (*.*)|*.*'
+        if ($ofd.ShowDialog() -eq 'OK') { $boxScript.Text = $ofd.FileName }
+    }.GetNewClosure())
+    $d.Controls.Add($browse)
+    $d.Controls.Add((New-UiLabel 'Runs as administrator before the VM boots and gets the VM name as its argument. If it fails, the VM is not started. Leave empty for none.' $x ($y + 62) $w 50 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
+    $y += 122
+    Add-MainDivider $d $y; $y += $pad
+    $tGpu = New-MainToggle 'Enable GPU pass-through' $x $y $w $s.Gpu; $d.Controls.Add($tGpu)
+    $d.Controls.Add((New-UiLabel 'On: adds a GPU partition and copies the host GPU drivers into the VM before each start. Off: removes the partition and leaves the drivers alone.' ($x + 46) ($y + 30) ($w - 46) 52 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
+    $y += 98
+    Add-MainDivider $d $y; $y += $pad
+    $forward = if ($null -ne $s.SshForwardAgent) { [bool]$s.SshForwardAgent } else { [bool](Get-HvmConfig $script:UiConfig).SshForwardAgent }
+    $sshBoxes = Add-MainSshFields $d $x $y $w $true $s.SshUser $s.SshPort $s.SshKeyFile $forward
+    $d.Controls.Add((New-UiLabel 'Used by the SSH button. Empty fields fall back to the SSH settings in Settings.' $x ($y + $sshBoxes.Height) $w 36 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
+    $y += $sshBoxes.Height + 44
+    Complete-MainDialog $d $boxName $y 'Save'
+
+    try {
+        while ($true) {
+            if ($d.ShowDialog($script:UiForm) -ne 'OK') { return $false }
+            $name = $boxName.Text.Trim(); $scriptPath = $boxScript.Text.Trim()
+            $sshUser = $sshBoxes.User.Text.Trim(); $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
+            $problem = Get-UiVmProblem $name $Item.Name $scriptPath
+            if (-not $problem) { $problem = Get-UiSshInputProblem $sshUser $sshPort $sshKey }
+            if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
+            if ($name -ne $Item.Name) {
+                try { Rename-VM -Name $Item.Name -NewName $name -ErrorAction Stop }
+                catch { [void][System.Windows.Forms.MessageBox]::Show($d, "Could not rename the VM:`n$($_.Exception.Message)", $d.Text, 'OK', 'Error'); continue }
+            }
+            Set-UiVmSetting $Item.Name $name $scriptPath $tGpu.Checked $sshUser $(if ($sshPort) { [int]$sshPort } else { 0 }) $sshKey $sshBoxes.Forward.Checked
+            return $true
         }
-    }
-    $save =New-UiBtn $(if ($isNew) { 'Create' } else { 'Save' }) ($x + $w - 100) $y 100 38 $T.Accent $T.AccentFg $T.RadiusBtn $true $script:MfButton $null $T.Back
-    $save.Add_Click({ $d.DialogResult = 'OK'; $d.Close() }.GetNewClosure())
-    $cancel = New-UiBtn 'Cancel' ($x + $w - 100 - 10 - 100) $y 100 38 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfButton $(if ($T.Outline) { $T.Border } else { $null }) $T.Back
-    $cancel.Add_Click({ $d.DialogResult = 'Cancel'; $d.Close() }.GetNewClosure())
-    $d.Controls.Add($cancel); $d.Controls.Add($save)
-    $d.ClientSize = New-Object System.Drawing.Size(380, ($y + 38 + 22))
-    $d.Add_Shown({ $boxName.Inner.SelectionStart = $boxName.Inner.Text.Length; $boxName.Inner.SelectionLength = 0 }.GetNewClosure())
+    } finally { $d.Dispose() }
+}
+
+# The dialog of a saved connection ($null = a new one): address, user, the Remote Desktop options (screen and
+# sharing) and the SSH options. An existing connection can be deleted here.
+function Show-UiConnectionDialog($Item) {
+    $T = $script:MT; $x = $script:MDlg.X; $w = $script:MDlg.W; $row = $script:MDlg.Field; $tog = $script:MDlg.Toggle; $pad = $script:MDlg.Pad
+    $isNew = -not $Item
+    $d = New-MainDialogForm $(if ($isNew) { 'New connection' } else { "Edit $($Item.Name)" })
+    # a new connection starts from the Settings page values; a saved one already carries its own (see Get-UiModel)
+    $g = Get-HvmConfig $script:UiConfig
+    $pick = { param($saved, $fallback) if ($isNew) { $fallback } else { $saved } }
+    $y = 20
+    $boxName = Add-MainTextRow $d 'Name' $(if ($isNew) { '' } else { $Item.Name }) $y; $y += $row
+    $boxAddr = Add-MainTextRow $d 'Address (host name or IP)' $(if ($isNew) { '' } else { $Item.Address }) $y; $y += $row
+    $boxUser = Add-MainTextRow $d 'User (optional)' $(if ($isNew) { '' } else { $Item.User }) $y; $y += $row
+    Add-MainDivider $d $y; $y += $pad
+    $tFull, $tMulti = Add-MainTogglePair $d 'Full screen' (& $pick $Item.Fullscreen $true) 'All monitors' (& $pick $Item.Multimon $true) $y; $y += $tog
+    Add-MainDivider $d $y; $y += $pad
+    Add-MainCaption $d 'Share with the remote computer' $y; $y += 28
+    $tClip, $tMic = Add-MainTogglePair $d 'Clipboard' (& $pick $Item.Clipboard $true) 'Microphone' (& $pick $Item.Microphone ([bool]$g.RdpMicrophone)) $y; $y += $tog
+    $tPrint, $tCards = Add-MainTogglePair $d 'Printers' (& $pick $Item.Printers ([bool]$g.RdpPrinters)) 'Smart cards' (& $pick $Item.Smartcards ([bool]$g.RdpSmartcards)) $y; $y += $tog
+    $tKeys = New-MainToggle 'Security keys' $x $y ([int](($w - 8) / 2)) ([bool](& $pick $Item.Webauthn ([bool]$g.RdpWebauthn))); $d.Controls.Add($tKeys); $y += $tog + 8
+    $boxDrives = Add-MainTextRow $d 'Drives to share (for example C:;D:)' (& $pick $Item.Drives "$($g.RdpDrives)") $y; $y += $row
+    Add-MainDivider $d $y; $y += $pad
+    $sshBoxes = Add-MainSshFields $d $x $y $w $false '' ([int](& $pick $Item.Port 0)) ([string](& $pick $Item.KeyFile '')) ([bool](& $pick $Item.ForwardAgent ([bool]$g.SshForwardAgent)))
+    $y += $sshBoxes.Height + 8
+    Complete-MainDialog $d $boxName $y $(if ($isNew) { 'Create' } else { 'Save' }) $(if ($isNew) { '' } else { "Delete the connection '$($Item.Name)'?" })
 
     try {
         while ($true) {
             if ($d.ShowDialog($script:UiForm) -ne 'OK') { return $false }
             if ($d.Tag -eq 'delete') { Remove-UiCustom $Item; return $true }
-            $name = $boxName.Text.Trim()
-            $problem = $null
-            if (-not $name) { $problem = 'Enter a name.' }
-            elseif ($name -match '[\r\n]' -or $name.Length -gt 100) { $problem = 'The name must be one line, up to 100 characters.' }
-            if ($isHv) {
-                $scriptPath = $boxScript.Text.Trim()
-                if (-not $problem -and $name -ne $Item.Name -and (Get-VM -Name $name -ErrorAction SilentlyContinue)) { $problem = "A VM named '$name' already exists." }
-                if (-not $problem -and $scriptPath -and -not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { $problem = "The pre-launch script was not found:`n$scriptPath" }
-                $sshUser = $sshBoxes.User.Text.Trim(); $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
-                if (-not $problem) { $problem = Get-UiSshInputProblem $sshUser $sshPort $sshKey }
-                if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
-                if ($name -ne $Item.Name) {
-                    try { Rename-VM -Name $Item.Name -NewName $name -ErrorAction Stop }
-                    catch { [void][System.Windows.Forms.MessageBox]::Show($d, "Could not rename the VM:`n$($_.Exception.Message)", $d.Text, 'OK', 'Error'); continue }
-                }
-                Set-UiVmSetting $Item.Name $name $scriptPath $tGpu.Checked $sshUser $(if ($sshPort) { [int]$sshPort } else { 0 }) $sshKey $sshBoxes.Forward.Checked
-                return $true
-            }
-            $addr = $boxAddr.Text.Trim(); $user = $boxUser.Text.Trim()
-            $existing = @(Get-UiCustom)
-            if (-not $problem -and ($existing | Where-Object { $_.Name -eq $name -and ($isNew -or $_.Name -ne $Item.Name) })) { $problem = "A connection named '$name' already exists." }
-            if (-not $problem -and $addr -notmatch '^[A-Za-z0-9._:\[\]-]+$') { $problem = 'Enter a host name or IP address (letters, digits, dots, dashes, colons).' }
-            if (-not $problem -and $user -match '[\r\n]') { $problem = 'The user name must be one line.' }
-            $drives = $boxDrives.Text.Trim()
-            if (-not $problem -and $drives -match '[\r\n]') { $problem = 'The drives list must be one line.' }
+            $name = $boxName.Text.Trim(); $addr = $boxAddr.Text.Trim(); $user = $boxUser.Text.Trim(); $drives = $boxDrives.Text.Trim()
             $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
-            if (-not $problem) { $problem = Get-UiSshInputProblem "" $sshPort $sshKey }      # the user is shared with Remote Desktop, which allows spaces; it is checked when SSH connects
+            $existing = @(Get-UiCustom)
+            $problem = Get-UiConnectionProblem $name $addr $user $drives $existing $(if ($isNew) { '' } else { $Item.Name })
+            # the user is shared with Remote Desktop, which allows spaces: it is checked when SSH connects
+            if (-not $problem) { $problem = Get-UiSshInputProblem '' $sshPort $sshKey }
             if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
             $entry = [pscustomobject]@{
                 Name = $name; Address = $addr; User = $user
@@ -828,6 +857,11 @@ function Show-UiEditDialog($Item) {
             return $true
         }
     } finally { $d.Dispose() }
+}
+
+# The edit dialog of a card: the VM dialog for a Hyper-V VM, the connection dialog for a saved connection or a new one
+function Show-UiEditDialog($Item) {
+    if ($Item -and $Item.Kind -eq 'hv') { Show-UiVmDialog $Item } else { Show-UiConnectionDialog $Item }
 }
 
 # ---------- system tray ----------
