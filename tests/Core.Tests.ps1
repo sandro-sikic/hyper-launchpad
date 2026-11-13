@@ -39,6 +39,7 @@ Describe 'Get-HvmDefaultConfig' {
         $c.SshUser | Should -Be ''
         $c.SshPort | Should -Be 22
         $c.SshKeyFile | Should -Be ''
+        $c.SshForwardAgent | Should -BeFalse
     }
     It 'points at config.json next to the scripts' {
         (Get-HvmDefaultConfig).ConfigFile | Should -Be (Get-HvmConfigPath)
@@ -255,6 +256,16 @@ Describe 'Get-HvmVmSettings' {
         $s.SshUser | Should -Be 'bob'
         $s.SshPort | Should -Be 2022
         $s.SshKeyFile | Should -Be 'C:\k\id'
+    }
+    It 'leaves agent forwarding unset unless the VM entry has it' {
+        Set-Content $script:f '{"Vms":[{"Name":"a"}]}'
+        (Get-HvmVmSettings 'a' $script:f).SshForwardAgent | Should -BeNullOrEmpty
+        (Get-HvmVmSettings 'nope' $script:f).SshForwardAgent | Should -BeNullOrEmpty
+    }
+    It 'reads the agent forwarding switch of the VM, on and off' {
+        Set-Content $script:f '{"Vms":[{"Name":"a","SshForwardAgent":true},{"Name":"b","SshForwardAgent":false}]}'
+        (Get-HvmVmSettings 'a' $script:f).SshForwardAgent | Should -BeTrue
+        (Get-HvmVmSettings 'b' $script:f).SshForwardAgent | Should -BeFalse
     }
 }
 Describe 'Remove-HvmGpuAdapter' {
@@ -832,6 +843,15 @@ Describe 'Get-HvmSshArgs' {
     It 'adds a quoted key file' {
         @(Get-HvmSshArgs 'h' 'bob' 22 'C:\my keys\id_ed25519') | Should -Be @('-i', '"C:\my keys\id_ed25519"', '--', 'bob@h')
     }
+    It 'forwards the agent with -A' {
+        @(Get-HvmSshArgs 'h' '' 22 '' $true) | Should -Be @('-A', '--', 'h')
+    }
+    It 'loads the -i key into the agent when forwarding it' {
+        @(Get-HvmSshArgs 'h' '' 22 'C:\k' $true) | Should -Be @('-i', '"C:\k"', '-A', '-o', 'AddKeysToAgent=yes', '--', 'h')
+    }
+    It 'does not forward the agent by default' {
+        @(Get-HvmSshArgs 'h' '' 22 'C:\k') | Should -Not -Contain '-A'
+    }
 }
 
 Describe 'Connect-HvmSsh' {
@@ -848,6 +868,10 @@ Describe 'Connect-HvmSsh' {
             Should -Invoke Start-Process -Times 1 -ParameterFilter {
                 $FilePath -eq 'cmd.exe' -and ($ArgumentList -join ' ') -eq '/k ssh.exe -p 2222 -- bob@10.0.0.5'
             }
+        }
+        It 'adds -A when the agent is forwarded' {
+            Connect-HvmSsh '10.0.0.5' '' 22 '' $true
+            Should -Invoke Start-Process -Times 1 -ParameterFilter { ($ArgumentList -join ' ') -eq '/k ssh.exe -A -- 10.0.0.5' }
         }
         It 'quotes the key file and allows a domain user' {
             Connect-HvmSsh 'host.example.com' 'CORP\bob' 22 'C:\my keys\id'
@@ -935,6 +959,22 @@ Describe 'Connect-HvmVm' {
             Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'ssh'; SshUser = 'root'; SshPort = 2200; SshKeyFile = 'C:\k'; ConfigFile = 'S:\c.json' })
             Should -Invoke Get-HvmVmSettings -Times 1 -ParameterFilter { $VMName -eq 'vm' -and $ConfigFile -eq 'S:\c.json' }
             Should -Invoke Connect-HvmSsh -Times 1 -ParameterFilter { $User -eq 'bob' -and $Port -eq 2022 -and $KeyFile -eq 'C:\vm.key' }
+        }
+        It 'forwards the agent when the global setting says so' {
+            Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'ssh'; SshForwardAgent = $true })
+            Should -Invoke Connect-HvmSsh -Times 1 -ParameterFilter { $ForwardAgent -eq $true }
+        }
+        It 'does not forward the agent by default' {
+            Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'ssh' })
+            Should -Invoke Connect-HvmSsh -Times 1 -ParameterFilter { $ForwardAgent -eq $false }
+        }
+        It 'lets the VM turn agent forwarding off or on against the global setting' {
+            Mock Get-HvmVmSettings { [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true; SshUser = ''; SshPort = 0; SshKeyFile = ''; SshForwardAgent = $false } }
+            Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'ssh'; SshForwardAgent = $true })
+            Should -Invoke Connect-HvmSsh -Times 1 -ParameterFilter { $ForwardAgent -eq $false }
+            Mock Get-HvmVmSettings { [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true; SshUser = ''; SshPort = 0; SshKeyFile = ''; SshForwardAgent = $true } }
+            Connect-HvmVm 'vm' (New-Cfg @{ ConnectMode = 'ssh'; SshForwardAgent = $false })
+            Should -Invoke Connect-HvmSsh -Times 1 -ParameterFilter { $ForwardAgent -eq $true }
         }
     }
 }

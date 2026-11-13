@@ -18,6 +18,7 @@ function Get-HvmDefaultConfig {
         SshUser               = ''         # default SSH user (empty = ssh asks / uses its own default); a VM can override it
         SshPort               = 22
         SshKeyFile            = ''         # private key passed to ssh -i (empty = ssh's default keys / agent)
+        SshForwardAgent       = $false     # ssh -A: lets the remote host use your ssh-agent (and so your keys) for onward logins
         RdpUser               = ''
         RdpFullscreen         = $true
         RdpMultimon           = $true
@@ -114,9 +115,9 @@ function Get-HvmConfig([string]$ConfigFile) {
 
 # Per-VM settings saved by the manager window (Edit): a pre-launch script, the GPU pass-through switch and the SSH
 # login. A VM without an entry (or an unreadable file) gets the defaults: no script, GPU pass-through on, and no SSH
-# override (empty user / key, port 0 = use the global SshUser / SshPort / SshKeyFile).
+# override (empty user / key, port 0, SshForwardAgent $null = use the global SshUser / SshPort / SshKeyFile / SshForwardAgent).
 function Get-HvmVmSettings([string]$VMName, [string]$ConfigFile) {
-    $settings = [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true; SshUser = ''; SshPort = 0; SshKeyFile = '' }
+    $settings = [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true; SshUser = ''; SshPort = 0; SshKeyFile = ''; SshForwardAgent = $null }
     $hit = @((Read-HvmConfigFile $ConfigFile).Vms | Where-Object { $_.Name -eq $VMName })[0]
     if ($hit) {
         if ($hit.PreLaunchScript) { $settings.PreLaunchScript = "$($hit.PreLaunchScript)" }
@@ -124,6 +125,7 @@ function Get-HvmVmSettings([string]$VMName, [string]$ConfigFile) {
         if ($hit.SshUser) { $settings.SshUser = "$($hit.SshUser)" }
         if ($hit.SshPort) { $settings.SshPort = [int]$hit.SshPort }
         if ($hit.SshKeyFile) { $settings.SshKeyFile = "$($hit.SshKeyFile)" }
+        if ($null -ne $hit.SshForwardAgent) { $settings.SshForwardAgent = [bool]$hit.SshForwardAgent }
     }
     $settings
 }
@@ -490,10 +492,14 @@ function Wait-HvmRdp([string]$VMName, [int]$WaitSeconds) { Wait-HvmPort $VMName 
 function Wait-HvmSsh([string]$VMName, [int]$Port, [int]$WaitSeconds) { Wait-HvmPort $VMName $Port $WaitSeconds 'SSH' }
 
 # Argument line for ssh.exe (Start-Process joins the items with spaces, so a key path is quoted here)
-function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$KeyFile) {
+function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$KeyFile, [bool]$ForwardAgent = $false) {
     $a = @()
     if ($Port -gt 0 -and $Port -ne 22) { $a += '-p', "$Port" }
     if ($KeyFile) { $a += '-i', "`"$KeyFile`"" }
+    if ($ForwardAgent) {
+        $a += '-A'                                         # forward the ssh-agent, not the key file itself
+        if ($KeyFile) { $a += '-o', 'AddKeysToAgent=yes' }  # so the -i key is actually in the agent that gets forwarded
+    }
     $a += '--'                  # everything after this is the target, never an ssh option
     $a += if ($User) { "$User@$Address" } else { $Address }
     $a
@@ -502,14 +508,14 @@ function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$Ke
 # Opens a command shell (cmd /k) in its own console window and runs ssh.exe in it. Windows hands that window to the
 # terminal the user configured as the default (Windows Terminal or the classic console), and /k keeps it open after
 # ssh exits so an error stays readable. The line is run by cmd.exe, so only plain characters are accepted in it.
-function Connect-HvmSsh([string]$Address, [string]$User, [int]$Port, [string]$KeyFile) {
+function Connect-HvmSsh([string]$Address, [string]$User, [int]$Port, [string]$KeyFile, [bool]$ForwardAgent = $false) {
     $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
     if (-not $ssh) { throw 'ssh.exe was not found. Install the "OpenSSH Client" optional feature of Windows (Settings > System > Optional features).' }
     if ($Address -notmatch '^[A-Za-z0-9._:\[\]-]+$') { throw "'$Address' is not a valid host name or IP address for SSH." }
     if ($User -and $User -notmatch '^[A-Za-z0-9._\\-]+$') { throw "The SSH user name '$User' can only contain letters, digits, dots, dashes, underscores and backslashes." }
     if ($KeyFile -match '[%"\r\n]') { throw 'The SSH key file path cannot contain % or " characters.' }
     Write-HvmLog "Opening SSH to $Address..."
-    Start-Process cmd.exe -ArgumentList ('/k ssh.exe ' + ((Get-HvmSshArgs $Address $User $Port $KeyFile) -join ' '))
+    Start-Process cmd.exe -ArgumentList ('/k ssh.exe ' + ((Get-HvmSshArgs $Address $User $Port $KeyFile $ForwardAgent) -join ' '))
 }
 
 function Get-HvmRdpLines([string]$Ip, $Config) {
@@ -556,9 +562,10 @@ function Connect-HvmVm([string]$VMName, $Config) {
         $user = if ($vm.SshUser) { $vm.SshUser } else { $Config.SshUser }
         $port = if ($vm.SshPort -gt 0) { $vm.SshPort } else { $Config.SshPort }
         $key = if ($vm.SshKeyFile) { $vm.SshKeyFile } else { $Config.SshKeyFile }
+        $forward = if ($null -ne $vm.SshForwardAgent) { [bool]$vm.SshForwardAgent } else { [bool]$Config.SshForwardAgent }
         $ip = Wait-HvmSsh $VMName $port $Config.RdpWaitSeconds
         Write-HvmLog "VM is reachable at $ip"
-        Connect-HvmSsh $ip $user $port $key
+        Connect-HvmSsh $ip $user $port $key $forward
     }
     elseif ($Config.ConnectMode -eq 'rdp') {
         $ip = Wait-HvmRdp $VMName $Config.RdpWaitSeconds
