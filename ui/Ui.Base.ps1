@@ -395,12 +395,17 @@ function Get-UiModel {
     try {
         $hv = @(Get-HvmVmList | ForEach-Object {
             [pscustomobject]@{
-                Kind = 'hv'; Name = $_.Name; State = $_.State; Detail = $_.State; Busy = $false
+                Kind = 'hv'; Name = $_.Name; State = $_.State; Detail = $_.State; Busy = $false; BusyOn = $false; BusySsh = $false; BusyOff = $false
                 Cpus = $_.Cpus; RamBytes = $_.RamBytes; CpuUsage = $_.CpuUsage; RamUsedBytes = $_.RamUsedBytes; RamDemandBytes = $_.RamDemandBytes
             }
         })
     } catch { $err = $_.Exception.Message }
-    foreach ($i in $hv) { $i.Busy = $script:UiJobs.ContainsKey("hv:$($i.Name)") }
+    foreach ($i in $hv) {                       # one background job per VM and button, so Connect and SSH run independently
+        $i.BusyOn = $script:UiJobs.ContainsKey("hv:$($i.Name):On")
+        $i.BusySsh = $script:UiJobs.ContainsKey("hv:$($i.Name):Ssh")
+        $i.BusyOff = $script:UiJobs.ContainsKey("hv:$($i.Name):Off")
+        $i.Busy = $i.BusyOn -or $i.BusySsh -or $i.BusyOff
+    }
     $cu = @(Get-UiCustom | ForEach-Object {
         [pscustomobject]@{
             Kind = 'rdp'; Name = "$($_.Name)"; State = 'RDP/SSH'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
@@ -414,7 +419,7 @@ function Get-UiModel {
 }
 
 function Get-UiSignature($Model) {
-    ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Busy)" }) -join ';') + '#' +
+    ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)" }) -join ';') + '#' +
     ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error
 }
 
@@ -422,11 +427,14 @@ function Get-UiSignature($Model) {
 function Get-UiRowActions($Item) {
     if ($Item.Kind -eq 'hv') {
         $first = if ($Item.State -eq 'Running') { 'Connect' } else { 'Start' }
-        $usable = (-not $Item.Busy -and $Item.State -in 'Off', 'Running')
+        # Each button is disabled only by its own running job, so after Connect you can still SSH and the other way round.
+        # While the VM is still Off a pending start owns the boot (pre-launch script, GPU setup), so then both stay disabled.
+        $booting = ($Item.State -eq 'Off' -and ($Item.BusyOn -or $Item.BusySsh))
+        $usable = (($Item.State -in 'Off', 'Running') -and -not $Item.BusyOff -and -not $booting)
         @(
-            @{ Key = 'on';  Text = $first; Enabled = $usable },
-            @{ Key = 'ssh'; Text = 'SSH';  Enabled = $usable },
-            @{ Key = 'off'; Text = 'Stop'; Enabled = ($Item.State -ne 'Off') },     # also while a Start / SSH is busy: Stop cancels it
+            @{ Key = 'on';  Text = $first; Enabled = ($usable -and -not $Item.BusyOn) },
+            @{ Key = 'ssh'; Text = 'SSH';  Enabled = ($usable -and -not $Item.BusySsh) },
+            @{ Key = 'off'; Text = 'Stop'; Enabled = ($Item.State -ne 'Off' -and -not $Item.BusyOff) },     # also while a Start / SSH is busy: Stop cancels it
             @{ Key = 'edit'; Text = 'Edit'; Enabled = (-not $Item.Busy) }
         )
     } else {
@@ -441,15 +449,19 @@ function Get-UiRowActions($Item) {
 # ---------- actions ----------
 
 function Start-UiJob($Item, [string]$Action) {
-    $key = "hv:$($Item.Name)"
-    if ($script:UiJobs.ContainsKey($key)) {
-        $running = $script:UiJobs[$key]
-        if ($Action -ne 'Off' -or $running.HvmAction -eq 'Off') { return }
-        # Stop while a Start / SSH is still waiting for the VM: cancel that job first so it cannot open a session afterwards
-        Stop-Job $running; Remove-Job $running -Force
-        $script:UiJobs.Remove($key)
+    $key = "hv:$($Item.Name):$Action"
+    if ($script:UiJobs.ContainsKey($key)) { return }
+    if ($Action -eq 'Off') {
+        # Stop while a Start / SSH is still waiting for the VM: cancel those jobs first so they cannot open a session afterwards
+        foreach ($other in @('On', 'Ssh')) {
+            $otherKey = "hv:$($Item.Name):$other"
+            if ($script:UiJobs.ContainsKey($otherKey)) {
+                Stop-Job $script:UiJobs[$otherKey]; Remove-Job $script:UiJobs[$otherKey] -Force
+                $script:UiJobs.Remove($otherKey)
+            }
+        }
     }
-    $job = Start-Job -ArgumentList $script:UiRoot, $Item.Name, $Action, $script:UiConfig -ScriptBlock {
+    $script:UiJobs[$key] = Start-Job -ArgumentList $script:UiRoot, $Item.Name, $Action, $script:UiConfig -ScriptBlock {
         param($root, $name, $action, $configFile)
         . (Join-Path $root 'HyperVManager.Platform.ps1')
         . (Join-Path $root 'HyperVManager.Core.ps1')
@@ -458,8 +470,6 @@ function Start-UiJob($Item, [string]$Action) {
         elseif ($action -eq 'Ssh') { Start-HvmVm $name (Get-HvmConfig $configFile) 'ssh' }    # same start, but attach over SSH
         else { Stop-HvmVm $name }
     }
-    Add-Member -InputObject $job -NotePropertyName HvmAction -NotePropertyValue $Action
-    $script:UiJobs[$key] = $job
 }
 function Update-UiJobs {
     foreach ($key in @($script:UiJobs.Keys)) {
