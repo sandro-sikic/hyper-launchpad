@@ -1,0 +1,9 @@
+#!/bin/sh
+# Optional: refuses a commit while the unit tests fail or coverage is below 100%.
+# Turn it on once, in this repository:   git config core.hooksPath .githooks
+# Needs PowerShell 7 (pwsh) and Pester 5 (see tests/Run-Tests.ps1). It takes about a minute.
+if ! command -v pwsh >/dev/null 2>&1; then
+    echo "pre-commit: pwsh (PowerShell 7) was not found, so the tests were not run." >&2
+    exit 1
+fi
+exec pwsh -NoProfile -File "$(git rev-parse --show-toplevel)/tests/Run-Tests.ps1"
