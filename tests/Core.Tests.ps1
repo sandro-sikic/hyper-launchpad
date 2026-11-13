@@ -818,19 +818,19 @@ Describe 'Wait-HvmSsh' {
 
 Describe 'Get-HvmSshArgs' {
     It 'is just the address without a user, port or key' {
-        @(Get-HvmSshArgs '10.0.0.5' '' 22 '') | Should -Be @('10.0.0.5')
+        @(Get-HvmSshArgs '10.0.0.5' '' 22 '') | Should -Be @('--', '10.0.0.5')
     }
     It 'treats port 0 as the default port' {
-        @(Get-HvmSshArgs '10.0.0.5' '' 0 '') | Should -Be @('10.0.0.5')
+        @(Get-HvmSshArgs '10.0.0.5' '' 0 '') | Should -Be @('--', '10.0.0.5')
     }
     It 'puts the user in front of the address' {
-        @(Get-HvmSshArgs '10.0.0.5' 'bob' 22 '') | Should -Be @('bob@10.0.0.5')
+        @(Get-HvmSshArgs '10.0.0.5' 'bob' 22 '') | Should -Be @('--', 'bob@10.0.0.5')
     }
     It 'adds a non-default port' {
-        @(Get-HvmSshArgs 'h' '' 2222 '') | Should -Be @('-p', '2222', 'h')
+        @(Get-HvmSshArgs 'h' '' 2222 '') | Should -Be @('-p', '2222', '--', 'h')
     }
     It 'adds a quoted key file' {
-        @(Get-HvmSshArgs 'h' 'bob' 22 'C:\my keys\id_ed25519') | Should -Be @('-i', '"C:\my keys\id_ed25519"', 'bob@h')
+        @(Get-HvmSshArgs 'h' 'bob' 22 'C:\my keys\id_ed25519') | Should -Be @('-i', '"C:\my keys\id_ed25519"', '--', 'bob@h')
     }
 }
 
@@ -845,7 +845,7 @@ Describe 'Connect-HvmSsh' {
         Mock Get-Command { [pscustomobject]@{ Source = 'C:\Windows\System32\OpenSSH\ssh.exe' } }
         Connect-HvmSsh '10.0.0.5' 'bob' 2222 ''
         Should -Invoke Start-Process -Times 1 -ParameterFilter {
-            $FilePath -eq 'C:\Windows\System32\OpenSSH\ssh.exe' -and ($ArgumentList -join ' ') -eq '-p 2222 bob@10.0.0.5'
+            $FilePath -eq 'C:\Windows\System32\OpenSSH\ssh.exe' -and ($ArgumentList -join ' ') -eq '-p 2222 -- bob@10.0.0.5'
         }
     }
 }

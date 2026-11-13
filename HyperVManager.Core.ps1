@@ -494,6 +494,7 @@ function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$Ke
     $a = @()
     if ($Port -gt 0 -and $Port -ne 22) { $a += '-p', "$Port" }
     if ($KeyFile) { $a += '-i', "`"$KeyFile`"" }
+    $a += '--'                  # everything after this is the target, never an ssh option
     $a += if ($User) { "$User@$Address" } else { $Address }
     $a
 }
