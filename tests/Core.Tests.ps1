@@ -370,6 +370,9 @@ Describe 'Test-HvmTcpPort' {
         $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
         Test-HvmTcpPort '127.0.0.1' $port 2000 | Should -BeFalse
     }
+    It 'is false when the connection attempt throws' {
+        Test-HvmTcpPort 'not a valid host name' 22 500 | Should -BeFalse
+    }
 }
 
 Describe 'Add-HvmCertToStore' {
