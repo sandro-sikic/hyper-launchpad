@@ -576,9 +576,20 @@ function Show-UiEditDialog($Item) {
         & $caption 'User (optional)'
         $boxUser = New-MainField $x ($y + 22) $w $(if ($rdp) { $rdp.User } else { '' }); $d.Controls.Add($boxUser); $y += 70
         & $line; $y += 18
-        $tFull = New-MainToggle 'Full screen' $x $y $w $(if ($rdp) { [bool]$rdp.Fullscreen } else { $true }); $d.Controls.Add($tFull); $y += 36
-        $tMulti = New-MainToggle 'Use all monitors' $x $y $w $(if ($rdp) { [bool]$rdp.Multimon } else { $true }); $d.Controls.Add($tMulti); $y += 36
-        $tClip = New-MainToggle 'Share clipboard' $x $y $w $(if ($rdp) { [bool]$rdp.Clipboard } else { $true }); $d.Controls.Add($tClip); $y += 44
+        # a new connection starts from the Settings page values; a saved one already carries its own (see Get-UiModel)
+        $g = Get-HvmConfig $script:UiConfig
+        $half = [int](($w - 8) / 2); $x2 = $x + $w - $half
+        $tFull = New-MainToggle 'Full screen' $x $y $half $(if ($rdp) { [bool]$rdp.Fullscreen } else { $true }); $d.Controls.Add($tFull)
+        $tMulti = New-MainToggle 'All monitors' $x2 $y $half $(if ($rdp) { [bool]$rdp.Multimon } else { $true }); $d.Controls.Add($tMulti); $y += 36
+        & $line; $y += 18
+        & $caption 'Share with the remote computer'; $y += 28
+        $tClip = New-MainToggle 'Clipboard' $x $y $half $(if ($rdp) { [bool]$rdp.Clipboard } else { $true }); $d.Controls.Add($tClip)
+        $tMic = New-MainToggle 'Microphone' $x2 $y $half $(if ($rdp) { [bool]$rdp.Microphone } else { [bool]$g.RdpMicrophone }); $d.Controls.Add($tMic); $y += 36
+        $tPrint = New-MainToggle 'Printers' $x $y $half $(if ($rdp) { [bool]$rdp.Printers } else { [bool]$g.RdpPrinters }); $d.Controls.Add($tPrint)
+        $tCards = New-MainToggle 'Smart cards' $x2 $y $half $(if ($rdp) { [bool]$rdp.Smartcards } else { [bool]$g.RdpSmartcards }); $d.Controls.Add($tCards); $y += 36
+        $tKeys = New-MainToggle 'Security keys' $x $y $half $(if ($rdp) { [bool]$rdp.Webauthn } else { [bool]$g.RdpWebauthn }); $d.Controls.Add($tKeys); $y += 44
+        & $caption 'Drives to share (for example C:;D:)'
+        $boxDrives = New-MainField $x ($y + 22) $w $(if ($rdp) { $rdp.Drives } else { "$($g.RdpDrives)" }); $d.Controls.Add($boxDrives); $y += 70
         & $line; $y += 18
         $sshBoxes = Add-MainSshFields $d $x $y $w $false '' $(if ($rdp) { [int]$rdp.Port } else { 0 }) $(if ($rdp) { $rdp.KeyFile } else { '' })
         $y += $sshBoxes.Height + 8
@@ -631,6 +642,8 @@ function Show-UiEditDialog($Item) {
             if (-not $problem -and ($existing | Where-Object { $_.Name -eq $name -and ($isNew -or $_.Name -ne $Item.Name) })) { $problem = "A connection named '$name' already exists." }
             if (-not $problem -and $addr -notmatch '^[A-Za-z0-9._:\[\]-]+$') { $problem = 'Enter a host name or IP address (letters, digits, dots, dashes, colons).' }
             if (-not $problem -and $user -match '[\r\n]') { $problem = 'The user name must be one line.' }
+            $drives = $boxDrives.Text.Trim()
+            if (-not $problem -and $drives -match '[\r\n]') { $problem = 'The drives list must be one line.' }
             $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
             if (-not $problem) { $problem = Test-MainSshInput '' $sshPort $sshKey }      # the user is shared with Remote Desktop, which allows spaces; it is checked when SSH connects
             if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
@@ -638,6 +651,7 @@ function Show-UiEditDialog($Item) {
                 Name = $name; Address = $addr; User = $user
                 Port = $(if ($sshPort) { [int]$sshPort } else { 0 }); KeyFile = $sshKey
                 Fullscreen = $tFull.Checked; Multimon = $tMulti.Checked; Clipboard = $tClip.Checked
+                Microphone = $tMic.Checked; Printers = $tPrint.Checked; Smartcards = $tCards.Checked; Webauthn = $tKeys.Checked; Drives = $drives
             }
             if ($isNew) { Save-UiCustom (@($existing) + $entry) }
             else { Save-UiCustom @($existing | ForEach-Object { if ($_.Name -eq $Item.Name) { $entry } else { $_ } }) }

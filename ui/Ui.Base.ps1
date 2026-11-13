@@ -406,6 +406,7 @@ function Get-UiModel {
         $i.BusyOff = $script:UiJobs.ContainsKey("hv:$($i.Name):Off")
         $i.Busy = $i.BusyOn -or $i.BusySsh -or $i.BusyOff
     }
+    $global = Get-HvmConfig $script:UiConfig        # the sharing options of a connection that has not set them yet follow the Settings page
     $cu = @(Get-UiCustom | ForEach-Object {
         [pscustomobject]@{
             Kind = 'rdp'; Name = "$($_.Name)"; State = 'RDP/SSH'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
@@ -413,6 +414,11 @@ function Get-UiModel {
             Fullscreen = if ($null -ne $_.Fullscreen) { [bool]$_.Fullscreen } else { $true }
             Multimon   = if ($null -ne $_.Multimon)   { [bool]$_.Multimon }   else { $true }
             Clipboard  = if ($null -ne $_.Clipboard)  { [bool]$_.Clipboard }  else { $true }
+            Microphone = if ($null -ne $_.Microphone) { [bool]$_.Microphone } else { [bool]$global.RdpMicrophone }
+            Printers   = if ($null -ne $_.Printers)   { [bool]$_.Printers }   else { [bool]$global.RdpPrinters }
+            Smartcards = if ($null -ne $_.Smartcards) { [bool]$_.Smartcards } else { [bool]$global.RdpSmartcards }
+            Webauthn   = if ($null -ne $_.Webauthn)   { [bool]$_.Webauthn }   else { [bool]$global.RdpWebauthn }
+            Drives     = if ($null -ne $_.Drives)     { "$($_.Drives)" }      else { "$($global.RdpDrives)" }
         }
     })
     [pscustomobject]@{ HyperV = $hv; Custom = $cu; Error = $err }
@@ -499,13 +505,18 @@ function Connect-UiCustomSsh($Item) {
 }
 
 function Connect-UiCustom($Item) {
-    $cfg = Get-HvmDefaultConfig
+    $cfg = Get-HvmConfig $script:UiConfig          # Settings page values (font smoothing, 60 fps, audio, signing, ...)
     $cfg.RdpUser = "$($Item.User)"
     $cfg.RdpFullscreen = [bool]$Item.Fullscreen; $cfg.RdpMultimon = [bool]$Item.Multimon; $cfg.RdpClipboard = [bool]$Item.Clipboard
+    $cfg.RdpMicrophone = [bool]$Item.Microphone; $cfg.RdpPrinters = [bool]$Item.Printers
+    $cfg.RdpSmartcards = [bool]$Item.Smartcards; $cfg.RdpWebauthn = [bool]$Item.Webauthn; $cfg.RdpDrives = "$($Item.Drives)"
     $file = Join-Path $env:TEMP ('RDP-' + ($Item.Name -replace '[^\w\.-]', '_') + '.rdp')
     # remote hosts: keep Windows' normal certificate check instead of the local-VM "connect anyway" level
     Get-HvmRdpLines $Item.Address $cfg | Where-Object { $_ -notmatch '^authentication level' } |
         Set-Content -LiteralPath $file -Encoding Unicode
+    # a signed file from a trusted local certificate skips the "publisher can't be identified" security warning;
+    # if signing is off or fails the connection still opens, Windows just shows its prompt
+    if ($cfg.RdpSign) { try { [void](Sign-HvmRdpFile $file) } catch { } }
     Start-Process mstsc.exe -ArgumentList "`"$file`""
 }
 
