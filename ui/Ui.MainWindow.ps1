@@ -209,6 +209,13 @@ function Update-Live($m) {
         }
     }
 }
+# The window is always half as tall as the screen it is on (title bar included); a longer list scrolls inside it
+function Get-MainClientHeight {
+    $form = $script:UiForm
+    $screen = [System.Windows.Forms.Screen]::FromControl($form).Bounds.Height
+    $frame = $form.Height - $form.ClientSize.Height
+    [Math]::Max(110, [int]($screen / 2) - $frame)
+}
 # After the window got taller (more VMs): slide it up so it never hangs off the bottom of the screen
 function Move-MainWindowOnScreen {
     $form = $script:UiForm
@@ -282,10 +289,10 @@ function Render($m) {
     }
     # A list taller than the window scrolls vertically, and the scroll bar takes some of the width. Narrow the cards
     # then (and widen them again once it fits) so the panel never needs a horizontal scroll bar.
-    $needsScroll = ($y + 4) -gt 660
+    $h = Get-MainClientHeight
+    $needsScroll = ($y + 4) -gt $h
     $fit = $script:UiForm.ClientSize.Width - 2 * $X - $(if ($needsScroll) { [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth } else { 0 })
     if ($script:MW -ne $fit) { $script:MW = $fit; Render $m; return }
-    $h = [Math]::Min(660, [Math]::Max(110, $y + 4))
     if ($script:UiForm.ClientSize.Height -ne $h) { $script:UiForm.ClientSize = New-Object System.Drawing.Size($script:UiForm.ClientSize.Width, $h) }
     Move-MainWindowOnScreen
 }
