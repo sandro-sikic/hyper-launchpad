@@ -13,7 +13,10 @@ using System;
 using System.Runtime.InteropServices;
 public static class HvmDwm {
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr hwnd, string subApp, string subIdList);
     static void Set(IntPtr h, int attr, int v) { try { DwmSetWindowAttribute(h, attr, ref v, 4); } catch { } }
+    // dark (or light) native scroll bars for a control: the visual style Windows uses for its own dark controls
+    public static void ScrollBars(IntPtr h, bool dark) { try { SetWindowTheme(h, dark ? "DarkMode_Explorer" : "Explorer", null); } catch { } }
     // colors are 0x00BBGGRR
     public static void Apply(IntPtr h, bool dark, int caption, int text, int border) {
         Set(h, 20, dark ? 1 : 0);   // immersive dark mode
@@ -28,6 +31,12 @@ public static class HvmDwm {
 
 $script:Collapsed = @{}
 $script:Glyph = @{ Start = 0xE768; Connect = 0xE7F4; SSH = 0xE756; Stop = 0xE71A; Remove = 0xE74D; Edit = 0xE70F; Add = 0xE710; Down = 0xE70D; Right = 0xE76C; Settings = 0xE713 }
+
+# The scroll bars of a scrolling panel follow the theme (the native ones are white otherwise)
+function Set-MainScrollTheme($Panel) {
+    $Panel.Add_HandleCreated({ [HvmDwm]::ScrollBars($this.Handle, [bool]$script:MT.Dark) })
+    if ($Panel.IsHandleCreated) { [HvmDwm]::ScrollBars($Panel.Handle, [bool]$script:MT.Dark) }
+}
 
 function Get-MainBgr($C) { [int]($C.R + ($C.G * 256) + ($C.B * 65536)) }
 
@@ -553,6 +562,7 @@ function Show-MainSettings {
     $d.ClientSize = New-Object System.Drawing.Size(380, ([Math]::Min(660, [Math]::Max(420, $work - 110))))
     $panel = New-Object System.Windows.Forms.Panel
     $panel.Dock = 'Fill'; $panel.AutoScroll = $true; $panel.BackColor = $T.Back
+    Set-MainScrollTheme $panel
     $d.Controls.Add($panel)
     # 22 px margins; the right one also leaves room for the scroll bar
     $script:MSettingsPanel = $panel; $script:MSettingsX = 22; $script:MSettingsW = 318
@@ -915,6 +925,7 @@ function Start-MainWindow($Theme, [string]$ScriptPath, [string]$ConfigFile, [str
     Set-MainChrome $form
     $panel = New-Object System.Windows.Forms.Panel
     $panel.Dock = 'Fill'; $panel.AutoScroll = $true; $panel.BackColor = $T.Back
+    Set-MainScrollTheme $panel
     $form.Controls.Add($panel)
     $script:MPanel = $panel
     if (-not $Shot) { Initialize-MainTray $form $T }     # tray mode; the screenshot mode must really close
