@@ -544,6 +544,36 @@ function Update-UiThumbs {
     }
 }
 
+# ---------- VM list poller (background thread) ----------
+
+# Starts a background runspace that asks Hyper-V for the VM list about every 1.5 seconds and keeps the latest answer in
+# $script:UiVmPoll (a synchronized table: Ready, Started, Stamp, Vms, Error), which Get-UiVmSnapshot reads. Hyper-V's answer takes
+# anywhere from 30 ms to over half a second; waiting for it on the window's thread froze the window every few seconds.
+function Start-UiVmPoller {
+    if ($script:UiVmPoll) { return }
+    $state = [hashtable]::Synchronized(@{ Stop = $false; Ready = $false; Started = (Get-Date); Stamp = $null; Vms = @(); Error = $null })
+    $shell = [powershell]::Create()
+    [void]$shell.AddScript({
+        param($root, $state)
+        . (Join-Path $root 'HyperVManager.Platform.ps1')
+        . (Join-Path $root 'HyperVManager.Core.ps1')
+        while (-not $state.Stop) {
+            try { $state.Vms = @(Get-HvmVmList); $state.Error = $null } catch { $state.Error = $_.Exception.Message }
+            $state.Stamp = Get-Date; $state.Ready = $true
+            for ($i = 0; $i -lt 15 -and -not $state.Stop; $i++) { Start-Sleep -Milliseconds 100 }
+        }
+    }).AddArgument($script:UiRoot).AddArgument($state)
+    $script:UiVmPollShell = $shell
+    $script:UiVmPollHandle = $shell.BeginInvoke()
+    $script:UiVmPoll = $state
+}
+
+function Stop-UiVmPoller {
+    if ($script:UiVmPoll) { $script:UiVmPoll.Stop = $true }
+    # the process is ending: do not wait for a Hyper-V call that may still be running
+    if ($script:UiVmPollShell) { [void]$script:UiVmPollShell.BeginStop($null, $null) }
+}
+
 # ---------- app loop ----------
 
 function Update-Ui([switch]$Force) {
@@ -617,6 +647,7 @@ function Start-UiApp($Form, [string]$Shot) {
             $script:ShotTimer.Start()
         }
     })
-    $Form.Add_FormClosed({ $script:UiTimer.Stop(); foreach ($j in $script:UiJobs.Values) { Remove-Job $j -Force } })
+    $Form.Add_FormClosed({ $script:UiTimer.Stop(); Stop-UiVmPoller; foreach ($j in $script:UiJobs.Values) { Remove-Job $j -Force } })
+    if (-not $Shot) { Start-UiVmPoller }      # the screenshot mode asks Hyper-V directly, so its picture never shows "Loading"
     [System.Windows.Forms.Application]::Run($Form)
 }

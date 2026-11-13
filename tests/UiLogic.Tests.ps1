@@ -19,12 +19,16 @@ BeforeEach {
     $script:UiConfig = Join-Path $TestDrive 'ui-config.json'
     Remove-Item $script:UiConfig -ErrorAction SilentlyContinue
     $script:UiJobs = @{}
+    $script:UiVmPoll = $null
 }
 
 Describe 'Get-UiEmptyText' {
     It 'explains an empty Hyper-V group, and a missing Hyper-V' {
         Get-UiEmptyText ([pscustomobject]@{ Error = $null }) 'hv' | Should -Be 'No virtual machines'
         Get-UiEmptyText ([pscustomobject]@{ Error = 'boom' }) 'hv' | Should -BeLike '*not available*'
+    }
+    It 'says the VMs are loading while the first answer is not in' {
+        Get-UiEmptyText ([pscustomobject]@{ Error = $null; Loading = $true }) 'hv' | Should -Be 'Loading virtual machines...'
     }
     It 'explains an empty custom group' {
         Get-UiEmptyText ([pscustomobject]@{ Error = $null }) 'custom' | Should -BeLike '*Use Create*'
@@ -149,6 +153,8 @@ Describe 'Get-UiSignature' {
         Get-UiSignature $m | Should -Not -Be $same
         $m = [pscustomobject]@{ HyperV = $base.HyperV; Custom = $base.Custom; Error = 'e' }
         Get-UiSignature $m | Should -Not -Be $same
+        $m = [pscustomobject]@{ HyperV = $base.HyperV; Custom = $base.Custom; Error = $null; Loading = $true }
+        Get-UiSignature $m | Should -Not -Be $same          # so the list is drawn again once the VMs have loaded
     }
     It 'ignores the status text of a job, so a new message does not rebuild the whole list' {
         # the status changes every few seconds while a Start or SSH waits; a changed signature clears and rebuilds
@@ -369,6 +375,82 @@ Describe 'Get-UiConnectionProblem' {
     It 'refuses a user or a drives list over several lines' {
         Get-UiConnectionProblem 'n' 'h' ('a' + [char]10 + 'b') '' $script:saved '' | Should -BeLike '*user name must be one line*'
         Get-UiConnectionProblem 'n' 'h' '' ('C:' + [char]10 + 'D:') $script:saved '' | Should -BeLike '*drives list must be one line*'
+    }
+}
+
+Describe 'Get-UiVmSnapshot' {
+    BeforeEach {
+        Mock Get-HvmVmList { @([pscustomobject]@{ Name = 'direct' }) }
+        $script:snap = @([pscustomobject]@{ Name = 'polled' })
+    }
+    It 'asks Hyper-V directly when no poller runs' {
+        $s = Get-UiVmSnapshot
+        $s.Loading | Should -BeFalse
+        @($s.Vms).Name | Should -Be @('direct')
+        Should -Invoke Get-HvmVmList -Times 1
+    }
+    It 'hands out the latest snapshot of the poller without asking Hyper-V' {
+        $script:UiVmPoll = @{ Ready = $true; Started = Get-Date; Stamp = Get-Date; Vms = $script:snap; Error = $null }
+        $s = Get-UiVmSnapshot
+        $s.Loading | Should -BeFalse
+        @($s.Vms).Name | Should -Be @('polled')
+        Should -Invoke Get-HvmVmList -Times 0
+    }
+    It 'passes on an error the poller ran into' {
+        $script:UiVmPoll = @{ Ready = $true; Started = Get-Date; Stamp = Get-Date; Vms = @(); Error = 'Hyper-V is off' }
+        { Get-UiVmSnapshot } | Should -Throw 'Hyper-V is off'
+    }
+    It 'says it is loading while the poller has not answered yet, without asking Hyper-V' {
+        $script:UiVmPoll = @{ Ready = $false; Started = Get-Date; Stamp = $null; Vms = @(); Error = $null }
+        $s = Get-UiVmSnapshot
+        $s.Loading | Should -BeTrue
+        @($s.Vms).Count | Should -Be 0
+        Should -Invoke Get-HvmVmList -Times 0
+    }
+    It 'asks directly when the poller has not answered for too long, or never recorded a start' {
+        $script:UiVmPoll = @{ Ready = $false; Started = (Get-Date).AddSeconds(-60); Stamp = $null; Vms = @(); Error = $null }
+        (Get-UiVmSnapshot).Vms.Name | Should -Be 'direct'
+        $script:UiVmPoll = @{ Ready = $false; Started = $null; Stamp = $null; Vms = @(); Error = $null }
+        (Get-UiVmSnapshot).Vms.Name | Should -Be 'direct'
+        Should -Invoke Get-HvmVmList -Times 2
+    }
+    It 'asks directly when a snapshot has no time stamp or is stale (the poller died)' {
+        $script:UiVmPoll = @{ Ready = $true; Started = Get-Date; Stamp = $null; Vms = $script:snap; Error = $null }
+        (Get-UiVmSnapshot).Vms.Name | Should -Be 'direct'
+        $script:UiVmPoll = @{ Ready = $true; Started = Get-Date; Stamp = (Get-Date).AddSeconds(-60); Vms = $script:snap; Error = $null }
+        (Get-UiVmSnapshot).Vms.Name | Should -Be 'direct'
+        Should -Invoke Get-HvmVmList -Times 2
+    }
+    It 'still accepts a snapshot that is a few seconds old' {
+        $script:UiVmPoll = @{ Ready = $true; Started = Get-Date; Stamp = (Get-Date).AddSeconds(-5); Vms = $script:snap; Error = $null }
+        @((Get-UiVmSnapshot).Vms).Name | Should -Be @('polled')
+    }
+}
+
+Describe 'Get-UiModel with a poller' {
+    It 'builds the VM cards from the snapshot' {
+        $script:UiVmPoll = @{ Ready = $true; Started = Get-Date; Stamp = Get-Date; Error = $null
+            Vms = @([pscustomobject]@{ Name = 'polled'; State = 'Running'; Cpus = 2; RamBytes = 1GB; CpuUsage = 3; RamUsedBytes = 1GB; RamDemandBytes = 0 }) }
+        Mock Get-HvmVmList { throw 'must not be asked' }
+        $m = Get-UiModel
+        $m.Error | Should -BeNullOrEmpty
+        $m.Loading | Should -BeFalse
+        @($m.HyperV).Name | Should -Be @('polled')
+    }
+    It 'is loading, with no VMs and no error, until the poller has answered' {
+        $script:UiVmPoll = @{ Ready = $false; Started = Get-Date; Stamp = $null; Vms = @(); Error = $null }
+        $m = Get-UiModel
+        $m.Loading | Should -BeTrue
+        $m.Error | Should -BeNullOrEmpty
+        @($m.HyperV).Count | Should -Be 0
+        Get-UiEmptyText $m 'hv' | Should -BeLike 'Loading*'
+    }
+    It 'reports an error of the poller like a direct one' {
+        $script:UiVmPoll = @{ Ready = $true; Started = Get-Date; Stamp = Get-Date; Vms = @(); Error = 'Hyper-V is off' }
+        $m = Get-UiModel
+        $m.Error | Should -Be 'Hyper-V is off'
+        $m.Loading | Should -BeFalse
+        @($m.HyperV).Count | Should -Be 0
     }
 }
 }

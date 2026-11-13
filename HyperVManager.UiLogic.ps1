@@ -5,7 +5,11 @@
 # background jobs, one per VM and action).
 
 function Get-UiEmptyText($Model, [string]$Group) {
-    if ($Group -eq 'hv') { if ($Model.Error) { 'Hyper-V is not available on this PC' } else { 'No virtual machines' } }
+    if ($Group -eq 'hv') {
+        if ($Model.Loading) { 'Loading virtual machines...' }
+        elseif ($Model.Error) { 'Hyper-V is not available on this PC' }
+        else { 'No virtual machines' }
+    }
     else { 'No connections yet. Use Create to add one.' }
 }
 
@@ -41,13 +45,38 @@ function Write-UiLog([string]$Message) {
     try { Add-Content -LiteralPath (Join-Path $env:TEMP 'hvm-ui-error.log') -Value "$(Get-Date -Format s) $Message" -ErrorAction Stop } catch { }
 }
 
+# The VM list for the window. Asking Hyper-V takes from 30 ms to well over half a second, and doing that on the
+# window's own thread froze it every few seconds, so a background poller (Start-UiVmPoller) keeps $script:UiVmPoll up
+# to date and this only reads its latest snapshot. Returns Loading (the poller has not answered yet, for the first few
+# seconds the Hyper-V module is being loaded) and Vms. A Hyper-V error of the poller is thrown here, so the model
+# reports it like a direct one. With no poller (tests), a poller that has died (its snapshot is stale), or one that
+# has not answered for too long, the list is asked for directly.
+function Get-UiVmSnapshot {
+    $poll = $script:UiVmPoll
+    if ($poll) {
+        $maxAge = $script:UiVmPollMaxAge
+        if ($poll.Ready) {
+            if ($poll.Stamp -and ((Get-Date) - $poll.Stamp).TotalSeconds -lt $maxAge) {
+                if ($poll.Error) { throw $poll.Error }
+                return [pscustomobject]@{ Loading = $false; Vms = @($poll.Vms) }
+            }
+        } elseif ($poll.Started -and ((Get-Date) - $poll.Started).TotalSeconds -lt $maxAge) {
+            return [pscustomobject]@{ Loading = $true; Vms = @() }
+        }
+    }
+    [pscustomobject]@{ Loading = $false; Vms = @(Get-HvmVmList) }
+}
+$script:UiVmPollMaxAge = 15       # seconds after which a snapshot (or a poller that never answers) counts as dead
+
 function Get-UiModel {
-    $hv = @(); $err = $null
+    $hv = @(); $err = $null; $loading = $false
     $file = Read-HvmConfigFile $script:UiConfig
     # VMs the user hid (Hidden in their Vms entry of config.json); a VM without an entry, such as a new one, is shown
     $hidden = @($file.Vms | Where-Object { $_.Hidden -eq $true } | ForEach-Object { "$($_.Name)" })
     try {
-        $hv = @(Get-HvmVmList | ForEach-Object {
+        $snapshot = Get-UiVmSnapshot
+        $loading = $snapshot.Loading
+        $hv = @($snapshot.Vms | ForEach-Object {
             [pscustomobject]@{
                 Kind = 'hv'; Name = $_.Name; State = $_.State; Detail = $_.State; Hidden = ($hidden -contains $_.Name); Status = $null; Busy = $false; BusyOn = $false; BusySsh = $false; BusyOff = $false
                 Cpus = $_.Cpus; RamBytes = $_.RamBytes; CpuUsage = $_.CpuUsage; RamUsedBytes = $_.RamUsedBytes; RamDemandBytes = $_.RamDemandBytes
@@ -77,14 +106,14 @@ function Get-UiModel {
             ForwardAgent = if ($null -ne $_.ForwardAgent) { [bool]$_.ForwardAgent } else { [bool]$global.SshForwardAgent }
         }
     })
-    [pscustomobject]@{ HyperV = $hv; Custom = $cu; Error = $err }
+    [pscustomobject]@{ HyperV = $hv; Custom = $cu; Error = $err; Loading = $loading }
 }
 
 function Get-UiSignature($Model) {
     # the status text is left out on purpose: it changes every few seconds while a job waits, and a changed signature
     # rebuilds the whole list (a flash). The window updates that text in place instead (Update-Live).
     ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Hidden)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)" }) -join ';') + '#' +
-    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error
+    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error + '#' + $Model.Loading
 }
 
 # The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect (RDP) + SSH + Edit (Edit also holds Delete)
