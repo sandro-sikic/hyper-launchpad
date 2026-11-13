@@ -499,13 +499,17 @@ function Get-HvmSshArgs([string]$Address, [string]$User, [int]$Port, [string]$Ke
     $a
 }
 
-# Opens ssh.exe in its own console window. Windows hands that window to the terminal the user configured as the
-# default (Windows Terminal or the classic console), so nothing terminal-specific is needed here.
+# Opens a command shell (cmd /k) in its own console window and runs ssh.exe in it. Windows hands that window to the
+# terminal the user configured as the default (Windows Terminal or the classic console), and /k keeps it open after
+# ssh exits so an error stays readable. The line is run by cmd.exe, so only plain characters are accepted in it.
 function Connect-HvmSsh([string]$Address, [string]$User, [int]$Port, [string]$KeyFile) {
     $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
     if (-not $ssh) { throw 'ssh.exe was not found. Install the "OpenSSH Client" optional feature of Windows (Settings > System > Optional features).' }
+    if ($Address -notmatch '^[A-Za-z0-9._:\[\]-]+$') { throw "'$Address' is not a valid host name or IP address for SSH." }
+    if ($User -and $User -notmatch '^[A-Za-z0-9._\\-]+$') { throw "The SSH user name '$User' can only contain letters, digits, dots, dashes, underscores and backslashes." }
+    if ($KeyFile -match '[%"\r\n]') { throw 'The SSH key file path cannot contain % or " characters.' }
     Write-HvmLog "Opening SSH to $Address..."
-    Start-Process $ssh.Source -ArgumentList (Get-HvmSshArgs $Address $User $Port $KeyFile)
+    Start-Process cmd.exe -ArgumentList ('/k ssh.exe ' + ((Get-HvmSshArgs $Address $User $Port $KeyFile) -join ' '))
 }
 
 function Get-HvmRdpLines([string]$Ip, $Config) {

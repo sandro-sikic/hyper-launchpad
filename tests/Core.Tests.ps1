@@ -841,11 +841,32 @@ Describe 'Connect-HvmSsh' {
         { Connect-HvmSsh '10.0.0.5' '' 22 '' } | Should -Throw '*OpenSSH Client*'
         Should -Invoke Start-Process -Times 0
     }
-    It 'starts ssh.exe with the built arguments' {
-        Mock Get-Command { [pscustomobject]@{ Source = 'C:\Windows\System32\OpenSSH\ssh.exe' } }
-        Connect-HvmSsh '10.0.0.5' 'bob' 2222 ''
-        Should -Invoke Start-Process -Times 1 -ParameterFilter {
-            $FilePath -eq 'C:\Windows\System32\OpenSSH\ssh.exe' -and ($ArgumentList -join ' ') -eq '-p 2222 -- bob@10.0.0.5'
+    Context 'with ssh.exe available' {
+        BeforeEach { Mock Get-Command { [pscustomobject]@{ Source = 'C:\Windows\System32\OpenSSH\ssh.exe' } } }
+        It 'runs ssh.exe inside a cmd shell that stays open' {
+            Connect-HvmSsh '10.0.0.5' 'bob' 2222 ''
+            Should -Invoke Start-Process -Times 1 -ParameterFilter {
+                $FilePath -eq 'cmd.exe' -and ($ArgumentList -join ' ') -eq '/k ssh.exe -p 2222 -- bob@10.0.0.5'
+            }
+        }
+        It 'quotes the key file and allows a domain user' {
+            Connect-HvmSsh 'host.example.com' 'CORP\bob' 22 'C:\my keys\id'
+            Should -Invoke Start-Process -Times 1 -ParameterFilter {
+                ($ArgumentList -join ' ') -eq '/k ssh.exe -i "C:\my keys\id" -- CORP\bob@host.example.com'
+            }
+        }
+        It 'refuses an address with shell characters' {
+            { Connect-HvmSsh '10.0.0.5&calc' '' 22 '' } | Should -Throw '*not a valid host name*'
+            Should -Invoke Start-Process -Times 0
+        }
+        It 'refuses a user name with shell characters' {
+            { Connect-HvmSsh '10.0.0.5' 'bob&calc' 22 '' } | Should -Throw '*SSH user name*'
+            Should -Invoke Start-Process -Times 0
+        }
+        It 'refuses a key path with % or quote characters' {
+            { Connect-HvmSsh '10.0.0.5' '' 22 'C:\%TEMP%\id' } | Should -Throw '*key file path*'
+            { Connect-HvmSsh '10.0.0.5' '' 22 'C:\a"b' } | Should -Throw '*key file path*'
+            Should -Invoke Start-Process -Times 0
         }
     }
 }
