@@ -1,4 +1,4 @@
-# Core logic of the Hyper-V manager (no UI): before a VM boots it runs the pre-launch script, sets up GPU
+﻿# Core logic of the Hyper-V manager (no UI): before a VM boots it runs the pre-launch script, sets up GPU
 # acceleration (GPU-P adapter + host driver copy) and Remote Desktop tweaks, then attaches with Remote Desktop.
 #
 # All settings live in ONE file, config.json in the folder above the src folder these scripts are in:

@@ -491,3 +491,16 @@ Describe 'Get-UiModel with a poller' {
     }
 }
 }
+
+Describe 'Source file encoding' {
+    # Windows PowerShell 5.1 (which runs the app) reads a file without a byte order mark as ANSI, so characters such as the
+    # middle dot would come out as "Â·". A file with any non-ASCII character must start with the UTF-8 byte order mark.
+    It 'gives every script that has non-ASCII characters a UTF-8 byte order mark' {
+        $bad = foreach ($f in Get-ChildItem (Join-Path $PSScriptRoot '..') -Recurse -Filter *.ps1 | Where-Object { $_.FullName -notmatch '[\\/]tests[\\/]' }) {   # the tests only run in PowerShell 7
+            $bytes = [IO.File]::ReadAllBytes($f.FullName)
+            $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+            if (-not $hasBom -and ($bytes | Where-Object { $_ -gt 127 } | Select-Object -First 1)) { $f.Name }
+        }
+        @($bad) | Should -BeNullOrEmpty
+    }
+}

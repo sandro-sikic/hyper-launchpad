@@ -1,4 +1,4 @@
-BeforeAll {
+﻿BeforeAll {
     # Stubs for Windows-only commands so they can be mocked on any OS
     foreach ($n in 'Get-VM', 'Get-VMNetworkAdapter', 'Get-VMSwitch', 'Get-VMGpuPartitionAdapter',
                    'Add-VMGpuPartitionAdapter', 'Set-VMGpuPartitionAdapter', 'Set-VM', 'Get-CimInstance',

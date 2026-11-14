@@ -1,4 +1,4 @@
-# The Hyper-V Manager window: accordion with side cards (Hyper-V group and Custom group) and the edit / create dialog.
+﻿# The Hyper-V Manager window: accordion with side cards (Hyper-V group and Custom group) and the edit / create dialog.
 # The look comes from a theme (colors, radii, font) passed to Start-MainWindow; all behaviour is in Ui.Base.ps1.
 #   - title bar is themed through DWM (dark/light, caption + border color, rounded window)
 #   - Segoe Fluent Icons (outline glyphs), Segoe UI Variable text
@@ -265,7 +265,7 @@ function Render($m) {
             $place = switch ($it.State) { 'Running' { 'No signal' } default { $it.State } }     # Off / RDP/SSH show their own name
             $c.Controls.Add((New-MainThumb $it 12 12 112 72 $place))
             $dotColor = if ($it.State -eq 'Running' -or $it.Online) { $T.Run } elseif ($it.State -in 'Off', 'RDP', 'SSH', 'RDP/SSH') { $T.Off } else { $T.Warn }
-            $dot = if ($it.Kind -eq 'hv' -or $it.Online) { [string][char]0x25CF } else { [string][char]0x25CB }
+            $dot = [string][char]0x25CF
             $c.Controls.Add((New-UiLabel $dot 136 11 16 22 $script:MfDot $dotColor $T.Surface))
             $c.Controls.Add((New-UiLabel $it.Name 152 11 ($W - 152 - 12) 22 $script:MfName $T.Text $T.Surface))
             if ($it.Kind -eq 'hv' -and $it.Busy) {       # what a running Start / SSH / Stop is doing right now (kept current by Update-Live)

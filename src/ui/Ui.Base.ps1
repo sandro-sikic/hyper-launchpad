@@ -1,4 +1,4 @@
-# Base of the Hyper-V Manager window: custom controls, data model, actions and the app loop (no layout in here).
+﻿# Base of the Hyper-V Manager window: custom controls, data model, actions and the app loop (no layout in here).
 #
 # Model:   Hyper-V group  = VMs from Get-VM        -> buttons: Start/Connect (key 'on'), SSH ('ssh'), Stop (key 'off'), Edit
 #          Custom group   = saved connections (RDP + SSH) -> buttons: Connect ('connect' = RDP), SSH ('ssh'), Edit (Edit has Delete)
