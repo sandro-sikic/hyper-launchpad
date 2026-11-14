@@ -6,6 +6,9 @@ A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines
   Start runs the VM's pre-launch script, prepares GPU pass-through (GPU partition adapter, a copy of the host GPU
   driver, Remote Desktop tweaks) while the VM is off, boots it, then attaches with Remote Desktop, SSH or the Hyper-V
   console. A checklist button next to the settings gear chooses which VMs are shown.
+- **Edit mode:** the button next to the settings gear turns the list into rows. Tick or untick a VM or connection to show
+  or hide it, and drag a row by its handle (or anywhere on it but the checkbox) to put it in another place. The order is
+  kept for each group, in `config.json`. Click the button again to leave the edit mode.
 - **Custom connections:** saved Remote Desktop / SSH hosts with their own screen, sharing (clipboard, microphone,
   printers, drives, ...) and SSH (port, key, agent forwarding) options. Each shows whether it is online: a green dot and
   "Online" when its Remote Desktop port or SSH port answers, "Offline" otherwise. This is checked in the background every

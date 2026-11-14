@@ -25,6 +25,22 @@ function Remove-UiCustom($Item) {
     Save-UiCustom @(Get-UiCustom | Where-Object { $_.Name -ne $Item.Name })
 }
 
+# Hides or shows a saved connection in the list (Hidden in its entry; no Hidden = shown)
+function Set-UiCustomHidden([string]$Name, [bool]$Hidden) {
+    Save-UiCustom @(Get-UiCustom | ForEach-Object {
+        if ($_.Name -eq $Name) { $_ | Add-Member -NotePropertyName Hidden -NotePropertyValue $Hidden -Force }
+        $_
+    })
+}
+
+# Puts the saved connections in the given order of names (the order of the Connections section is the order shown);
+# a connection that is not named stays after the named ones
+function Set-UiCustomOrder([string[]]$Names) {
+    $items = @(Get-UiCustom)
+    $named = @($Names | ForEach-Object { $n = $_; $items | Where-Object { $_.Name -eq $n } | Select-Object -First 1 } | Where-Object { $_ })
+    Save-UiCustom (@($named) + @($items | Where-Object { $Names -notcontains $_.Name }))
+}
+
 # ---------- model ----------
 
 # The latest progress message of the background jobs of a VM (for example "Waiting for 'vm' to boot and accept SSH..."),
@@ -84,11 +100,20 @@ function Get-UiDetailText($Item) {
     "$(if ($Item.Online) { 'Online' } else { 'Offline' }) $([char]0x00B7) $($Item.Detail)"
 }
 
+# The VMs the user has put in an order first (by that order), the rest after them in the order they came in
+function Sort-UiByOrder($Items, $Order) {
+    $items = @($Items)
+    $pos = @{}; for ($i = 0; $i -lt $items.Count; $i++) { $pos[$items[$i].Name] = $i }
+    @($items | Sort-Object -Property @{ Expression = { if ($Order.ContainsKey($_.Name)) { 0 } else { 1 } } },
+                                     @{ Expression = { if ($Order.ContainsKey($_.Name)) { $Order[$_.Name] } else { $pos[$_.Name] } } })
+}
+
 function Get-UiModel {
     $hv = @(); $err = $null; $loading = $false
     $file = Read-HvmConfigFile $script:UiConfig
     # VMs the user hid (Hidden in their Vms entry of config.json); a VM without an entry, such as a new one, is shown
     $hidden = @($file.Vms | Where-Object { $_.Hidden -eq $true } | ForEach-Object { "$($_.Name)" })
+    $order = @{}; foreach ($v in @($file.Vms)) { if ($null -ne $v.Order) { $order["$($v.Name)"] = [int]$v.Order } }      # the order the user gave the VMs (Order of their Vms entry)
     try {
         $snapshot = Get-UiVmSnapshot
         $loading = $snapshot.Loading
@@ -98,6 +123,7 @@ function Get-UiModel {
                 Cpus = $_.Cpus; RamBytes = $_.RamBytes; CpuUsage = $_.CpuUsage; RamUsedBytes = $_.RamUsedBytes; RamDemandBytes = $_.RamDemandBytes
             }
         })
+        $hv = Sort-UiByOrder $hv $order
     } catch { $err = $_.Exception.Message }
     foreach ($i in $hv) {                       # one background job per VM and button, so Connect and SSH run independently
         $i.BusyOn = $script:UiJobs.ContainsKey("hv:$($i.Name):On")
@@ -110,7 +136,7 @@ function Get-UiModel {
     $global = Get-HvmConfig $script:UiConfig        # the sharing options of a connection that has not set them yet follow the Settings page
     $cu = @(@($file.Connections) | ForEach-Object {
         [pscustomobject]@{
-            Kind = 'rdp'; Name = "$($_.Name)"; State = 'RDP/SSH'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
+            Kind = 'rdp'; Name = "$($_.Name)"; Hidden = ($_.Hidden -eq $true); State = 'RDP/SSH'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
             Online = $(if ($states.ContainsKey("$($_.Name)")) { [bool]$states["$($_.Name)"] } else { $null })
             Port = $(if ($_.Port) { [int]$_.Port } else { 0 }); KeyFile = "$($_.KeyFile)"
             Fullscreen = if ($null -ne $_.Fullscreen) { [bool]$_.Fullscreen } else { $true }
@@ -131,7 +157,7 @@ function Get-UiSignature($Model) {
     # the status text is left out on purpose: it changes every few seconds while a job waits, and a changed signature
     # rebuilds the whole list (a flash). The window updates that text in place instead (Update-Live).
     ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Hidden)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)" }) -join ';') + '#' +
-    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)|$($_.Online)" }) -join ';') + '#' + $Model.Error + '#' + $Model.Loading
+    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)|$($_.Online)|$($_.Hidden)" }) -join ';') + '#' + $Model.Error + '#' + $Model.Loading
 }
 
 # The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect (RDP) + SSH + Edit (Edit also holds Delete)
@@ -170,6 +196,7 @@ function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [b
         param($data)
         $previous = @($data.Vms | Where-Object { $_.Name -eq $OldName })[0]      # a renamed VM stays hidden if it was hidden
         if ($previous -and $previous.Hidden -eq $true) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $true }
+        if ($previous -and $null -ne $previous.Order) { $entry | Add-Member -NotePropertyName Order -NotePropertyValue $previous.Order }      # and keeps its place in the list
         $data.Vms = @(@($data.Vms | Where-Object { $_.Name -ne $OldName -and $_.Name -ne $NewName }) + $entry)
     }.GetNewClosure()
 }
@@ -182,6 +209,36 @@ function Set-UiVmHidden([string]$Name, [bool]$Hidden) {
         if ($entry) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $Hidden -Force }
         else { $data.Vms = @(@($data.Vms) + [pscustomobject]@{ Name = $Name; Hidden = $Hidden }) }
     }.GetNewClosure()
+}
+
+# Saves the order of the Hyper-V VMs: the names, first to last, become the Order (0, 1, 2...) of their Vms entries
+function Set-UiVmOrder([string[]]$Names) {
+    Update-HvmConfigFile $script:UiConfig {
+        param($data)
+        $vms = @($data.Vms)
+        for ($i = 0; $i -lt $Names.Count; $i++) {
+            $entry = @($vms | Where-Object { $_.Name -eq $Names[$i] })[0]
+            if ($entry) { $entry | Add-Member -NotePropertyName Order -NotePropertyValue $i -Force }
+            else { $vms += [pscustomobject]@{ Name = $Names[$i]; Order = $i } }
+        }
+        $data.Vms = $vms
+    }.GetNewClosure()
+}
+
+# ---------- reordering by dragging ----------
+
+# The list of names with the one at index From moved to index To
+function Move-UiListItem([string[]]$Names, [int]$From, [int]$To) {
+    $list = [System.Collections.Generic.List[string]]::new()
+    foreach ($n in $Names) { $list.Add($n) }
+    $item = $list[$From]; $list.RemoveAt($From); $list.Insert($To, $item)
+    @($list)
+}
+
+# The row a dragged row is over: rows are Slot pixels apart, the first one starts at FirstTop; CenterY is the middle of
+# the dragged row. Always a valid index (a row dragged past the ends lands first or last).
+function Get-UiDropIndex([double]$CenterY, [double]$FirstTop, [double]$Slot, [int]$Count) {
+    [Math]::Max(0, [Math]::Min($Count - 1, [int][Math]::Floor(($CenterY - $FirstTop) / $Slot)))
 }
 
 # ---------- settings page ----------

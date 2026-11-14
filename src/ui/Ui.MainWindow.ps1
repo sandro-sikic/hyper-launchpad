@@ -30,8 +30,10 @@ public static class HvmDwm {
 }
 
 $script:Collapsed = @{}
-$script:MManage = $false     # the "choose which VMs are shown" list is open (checkboxes instead of the VM cards)
-$script:Glyph = @{ Start = 0xE768; Connect = 0xE7F4; SSH = 0xE756; List = 0xE9D5; Check = 0xE73E; Stop = 0xE71A; Remove = 0xE74D; Edit = 0xE70F; Add = 0xE710; Down = 0xE70D; Right = 0xE76C; Settings = 0xE713 }
+$script:MManage = $false     # the edit mode of the list is on: every row is a checkbox and a drag handle instead of a card
+$script:MDragCards = @{}     # group -> its rows in the edit mode, first to last (what a drag moves around)
+$script:MDrag = $null        # the row being dragged, while the mouse button is down
+$script:Glyph = @{ Start = 0xE768; Connect = 0xE7F4; SSH = 0xE756; List = 0xE9D5; Check = 0xE73E; Stop = 0xE71A; Remove = 0xE74D; Edit = 0xE70F; Add = 0xE710; Down = 0xE70D; Right = 0xE76C; Settings = 0xE713; Grip = 0xE700 }
 
 # The scroll bars of a scrolling panel follow the theme (the native ones are white otherwise)
 function Set-MainScrollTheme($Panel) {
@@ -129,12 +131,12 @@ function Add-MainHeader([string]$Title, [int]$Count, [string]$Which, [ref]$Y) {
         $gear.Add_Click({ Show-MainSettings })
         $script:MTip.SetToolTip($gear, 'Settings')
         $script:MPanel.Controls.Add($gear)
-        # next to it: the checklist that turns on the "choose which VMs are shown" list
+        # next to it: the edit button, which turns the list into rows to show, hide and reorder
         $list = if ($script:MManage) { New-UiBtn '' ($X + $W - 72) $Y.Value 34 30 $T.Accent $T.AccentFg $T.RadiusBtn $true $script:MfBody $null $T.Back }
                 else { New-UiBtn '' ($X + $W - 72) $Y.Value 34 30 $T.Back $T.Muted $T.RadiusBtn $true $script:MfBody $null $T.Back }
         $list.Icon = ConvertTo-MainGlyph $script:Glyph.List; $list.IconFont = $script:MfIcon
         $list.Add_Click({ $script:MManage = -not $script:MManage; Update-Ui -Force })
-        $script:MTip.SetToolTip($list, $(if ($script:MManage) { 'Done choosing which VMs are shown' } else { 'Choose which VMs are shown' }))
+        $script:MTip.SetToolTip($list, $(if ($script:MManage) { 'Done editing the list' } else { 'Edit the list: show or hide, and drag to reorder' }))
         $script:MPanel.Controls.Add($list)
     }
     if ($Which -eq 'custom') {
@@ -217,6 +219,71 @@ function Get-MainClientHeight {
     $frame = $form.Height - $form.ClientSize.Height
     [Math]::Max(110, [int]($screen / 2) - $frame)
 }
+# ---------- edit mode: show, hide and drag to reorder ----------
+
+function Set-MainItemShown($Tag) {
+    if ($Tag.Group -eq 'hv') { Set-UiVmHidden $Tag.Name $Tag.Shown } else { Set-UiCustomHidden $Tag.Name $Tag.Shown }
+    Update-Ui -Force
+}
+
+# The row a mouse event belongs to: the row itself, or the label on it
+function Get-MainDragRow($Sender) { if ($Sender -is [HvmCard]) { $Sender } else { $Sender.Parent } }
+
+function Get-MainPointerY { [System.Windows.Forms.Cursor]::Position.Y }      # one place to ask, so a test can move the pointer
+
+function Start-MainDrag($Sender, $E) {
+    if ($E.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+    $row = Get-MainDragRow $Sender
+    $rows = @($script:MDragCards[$row.Tag.Group])
+    $script:MDrag = @{
+        Row = $row; Rows = $rows; From = [array]::IndexOf($rows, $row); To = [array]::IndexOf($rows, $row)
+        Tops = @($rows | ForEach-Object { $_.Top }); StartY = Get-MainPointerY; Moving = $false
+    }
+    $Sender.Capture = $true         # the moves and the release arrive here even when the pointer leaves the control
+}
+
+# While the button is down: the row follows the pointer (kept inside its group), the other rows make room for it
+function Move-MainDrag($Sender, $E) {
+    $d = $script:MDrag
+    if (-not $d -or $d.Row.IsDisposed) { return }
+    $dy = (Get-MainPointerY) - $d.StartY
+    if (-not $d.Moving) {
+        if ([Math]::Abs($dy) -lt 5) { return }            # a small shake of a click is not a drag
+        $d.Moving = $true
+        $d.Row.BringToFront(); $d.Row.Fill = $script:MT.Surface2; $d.Row.BorderColor = $script:MT.Accent        # lifted: lighter, with an amber edge
+        foreach ($part in $d.Row.Controls) { if ($part -is [System.Windows.Forms.Label]) { $part.BackColor = $script:MT.Surface2 } }
+        $d.Row.Invalidate()
+    }
+    $count = $d.Rows.Count
+    $d.Row.Top = [Math]::Max($d.Tops[0], [Math]::Min($d.Tops[$count - 1], $d.Tops[$d.From] + $dy))
+    $slot = if ($count -gt 1) { $d.Tops[1] - $d.Tops[0] } else { 52 }
+    $d.To = Get-UiDropIndex ($d.Row.Top + $d.Row.Height / 2) $d.Tops[0] $slot $count
+    $order = @(Move-UiListItem @(0..($count - 1) | ForEach-Object { "$_" }) $d.From $d.To)       # which row is in which place now
+    for ($place = 0; $place -lt $count; $place++) {
+        $row = $d.Rows[[int]$order[$place]]
+        if ($row -ne $d.Row) { $row.Top = $d.Tops[$place] }
+    }
+}
+
+# Button released: a drag saves the new order; a click on a name toggles it
+function Stop-MainDrag($Sender, $E) {
+    $d = $script:MDrag
+    if (-not $d) { return }
+    $script:MDrag = $null
+    $Sender.Capture = $false
+    if ($d.Row.IsDisposed) { return }
+    if ($d.Moving) {
+        if ($d.To -ne $d.From) {
+            $names = @(Move-UiListItem @($d.Rows | ForEach-Object { $_.Tag.Name }) $d.From $d.To)
+            if ($d.Row.Tag.Group -eq 'hv') { Set-UiVmOrder $names } else { Set-UiCustomOrder $names }
+        }
+        Update-Ui -Force
+    } elseif ($Sender -is [System.Windows.Forms.Label] -and $Sender.Tag -and
+              $Sender.ClientRectangle.Contains($Sender.PointToClient([System.Windows.Forms.Cursor]::Position))) {
+        Set-MainItemShown $d.Row.Tag
+    }
+}
+
 # After the window got taller (more VMs): slide it up so it never hangs off the bottom of the screen
 function Move-MainWindowOnScreen {
     $form = $script:UiForm
@@ -228,33 +295,46 @@ function Move-MainWindowOnScreen {
 function Render($m) {
     $T = $script:MT; $X = $script:MX; $W = $script:MW; $CardH = 96
     Clear-UiPanel $script:MPanel
+    $script:MDrag = $null
     $script:MStats = @{}; $script:MStatusLabels = @{}
     $y = 10
     foreach ($g in @(@('Hyper-V', $m.HyperV, 'hv'), @('Custom', $m.Custom, 'custom'))) {
         $items = @($g[1])
         $total = $items.Count
-        if ($g[2] -eq 'hv' -and -not $script:MManage) { $items = @($items | Where-Object { -not $_.Hidden }) }    # hidden VMs only show in the checklist
+        if (-not $script:MManage) { $items = @($items | Where-Object { -not $_.Hidden }) }    # hidden ones only show in the edit mode
+        $script:MDragCards[$g[2]] = @()
         if (-not (Add-MainHeader $g[0] $items.Count $g[2] ([ref]$y))) { continue }
         if (-not $items.Count) {
-            $empty = if ($g[2] -eq 'hv' -and $total -gt 0) { 'All VMs are hidden. Use the checklist button to show them.' } else { Get-UiEmptyText $m $g[2] }
+            $empty = if ($total -gt 0) { "All $(if ($g[2] -eq 'hv') { 'VMs' } else { 'connections' }) are hidden. Use the edit button to show them." } else { Get-UiEmptyText $m $g[2] }
             $script:MPanel.Controls.Add((New-UiLabel $empty ($X + 4) $y ($W - 8) 22 $script:MfSmall $T.Muted $T.Back))
             $y += 30
         }
         foreach ($it in $items) {
-            if ($g[2] -eq 'hv' -and $script:MManage) {          # checklist row: a checkbox, the name and the state
+            if ($script:MManage) {          # edit row: a drag handle, a checkbox (shown or hidden), the name and the state
                 $c = New-Object HvmCard
                 $c.SetBounds($X, $y, $W, 44)
                 $c.BackColor = $T.Back; $c.Fill = $T.Surface; $c.BorderColor = $T.Border; $c.Radius = $T.RadiusCard
-                $tag = @{ Name = $it.Name; Shown = (-not $it.Hidden) }
-                $box = New-MainCheck (-not $it.Hidden) 12 11
+                $tag = @{ Name = $it.Name; Group = $g[2]; Shown = (-not $it.Hidden) }
+                $c.Tag = $tag
+                $grip = New-UiLabel (ConvertTo-MainGlyph $script:Glyph.Grip) 8 11 26 22 $script:MfIcon $T.Muted $T.Surface 'MiddleCenter'
+                $grip.Cursor = [System.Windows.Forms.Cursors]::SizeNS
+                $script:MTip.SetToolTip($grip, 'Drag to reorder')
+                $c.Controls.Add($grip)
+                $box = New-MainCheck (-not $it.Hidden) 40 11
                 $box.Tag = $tag
-                $box.Add_Click({ Set-UiVmHidden $this.Tag.Name $this.Tag.Shown; Update-Ui -Force })    # shown -> hide, hidden -> show
+                $box.Add_Click({ Set-MainItemShown $this.Tag })        # shown -> hide, hidden -> show
                 $c.Controls.Add($box)
-                $nameLabel = New-UiLabel $it.Name 46 11 ($W - 46 - 100) 22 $script:MfName $(if ($it.Hidden) { $T.Muted } else { $T.Text }) $T.Surface
-                $nameLabel.Tag = $tag; $nameLabel.Cursor = [System.Windows.Forms.Cursors]::Hand
-                $nameLabel.Add_Click({ Set-UiVmHidden $this.Tag.Name $this.Tag.Shown; Update-Ui -Force })
+                $nameLabel = New-UiLabel $it.Name 74 11 ($W - 74 - 100) 22 $script:MfName $(if ($it.Hidden) { $T.Muted } else { $T.Text }) $T.Surface
+                $nameLabel.Tag = $tag; $nameLabel.Cursor = [System.Windows.Forms.Cursors]::Hand       # a click on the name toggles it like the checkbox
                 $c.Controls.Add($nameLabel)
-                $c.Controls.Add((New-UiLabel $(if ($it.Hidden) { 'Hidden' } else { $it.State }) ($W - 12 - 88) 11 88 22 $script:MfSmall $T.Muted $T.Surface 'MiddleRight'))
+                $stateLabel = New-UiLabel $(if ($it.Hidden) { 'Hidden' } else { $it.State }) ($W - 12 - 88) 11 88 22 $script:MfSmall $T.Muted $T.Surface 'MiddleRight'
+                $c.Controls.Add($stateLabel)
+                foreach ($grab in @($c, $grip, $nameLabel, $stateLabel)) {       # the row is dragged by any part of it but the checkbox
+                    $grab.Add_MouseDown({ param($s, $e) Start-MainDrag $s $e })
+                    $grab.Add_MouseMove({ param($s, $e) Move-MainDrag $s $e })
+                    $grab.Add_MouseUp({ param($s, $e) Stop-MainDrag $s $e })
+                }
+                $script:MDragCards[$g[2]] += , $c
                 $script:MPanel.Controls.Add($c)
                 $y += 44 + 8
                 continue
@@ -875,6 +955,7 @@ function Show-UiConnectionDialog($Item) {
                 Fullscreen = $tFull.Checked; Multimon = $tMulti.Checked; Clipboard = $tClip.Checked
                 Microphone = $tMic.Checked; Printers = $tPrint.Checked; Smartcards = $tCards.Checked; Webauthn = $tKeys.Checked; Drives = $drives
             }
+            if (-not $isNew -and $Item.Hidden) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $true }      # and stays hidden if it was
             if ($isNew) { Save-UiCustom (@($existing) + $entry) }
             else { Save-UiCustom @($existing | ForEach-Object { if ($_.Name -eq $Item.Name) { $entry } else { $_ } }) }
             return $true

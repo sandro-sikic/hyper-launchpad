@@ -504,3 +504,76 @@ Describe 'Source file encoding' {
         @($bad) | Should -BeNullOrEmpty
     }
 }
+
+Describe 'Edit mode: order and hidden state' {
+    BeforeEach {
+        $script:UiConfig = Join-Path $TestDrive 'edit-config.json'; Remove-Item $script:UiConfig -ErrorAction SilentlyContinue
+        $script:UiJobs = @{}; $script:UiVmPoll = $null; $script:UiConnPoll = $null
+        Mock Get-HvmVmList {
+            @('a', 'b', 'c') | ForEach-Object { [pscustomobject]@{ Name = $_; State = 'Off'; Cpus = 1; RamBytes = 1GB; CpuUsage = 0; RamUsedBytes = 0; RamDemandBytes = 0 } }
+        }
+        Set-Content $script:UiConfig '{"Vms":[{"Name":"b","Gpu":true}],"Connections":[{"Name":"c1","Address":"h1"},{"Name":"c2","Address":"h2"},{"Name":"c3","Address":"h3"}]}'
+    }
+    It 'lists VMs without an order as Hyper-V gave them' {
+        @((Get-UiModel).HyperV).Name | Should -Be @('a', 'b', 'c')
+    }
+    It 'saves the order of the VMs in their entries and lists them in that order' {
+        Set-UiVmOrder @('c', 'a', 'b')
+        @((Get-UiModel).HyperV).Name | Should -Be @('c', 'a', 'b')
+        $vms = (Read-HvmConfigFile $script:UiConfig).Vms
+        ($vms | Where-Object Name -eq 'b').Gpu | Should -BeTrue          # the other settings of the entry stay
+        ($vms | Where-Object Name -eq 'c').Order | Should -Be 0
+    }
+    It 'puts a VM that was never ordered (a new one) after the ordered ones' {
+        Set-UiVmOrder @('c', 'b')
+        @((Get-UiModel).HyperV).Name | Should -Be @('c', 'b', 'a')
+    }
+    It 'keeps the place of a VM through a save of its settings' {
+        Set-UiVmOrder @('b', 'a', 'c')
+        Set-UiVmSetting 'b' 'b' '' $true
+        @((Get-UiModel).HyperV).Name | Should -Be @('b', 'a', 'c')
+    }
+    It 'hides and shows a connection, and hidden shows in the model' {
+        Set-UiCustomHidden 'c2' $true
+        $c = (Get-UiModel).Custom
+        ($c | Where-Object Name -eq 'c2').Hidden | Should -BeTrue
+        ($c | Where-Object Name -eq 'c1').Hidden | Should -BeFalse
+        Set-UiCustomHidden 'c2' $false
+        ((Get-UiModel).Custom | Where-Object Name -eq 'c2').Hidden | Should -BeFalse
+    }
+    It 'keeps the order of the connections as the Connections section has them, and reorders them' {
+        @((Get-UiModel).Custom).Name | Should -Be @('c1', 'c2', 'c3')
+        Set-UiCustomOrder @('c3', 'c1', 'c2')
+        @((Get-UiModel).Custom).Name | Should -Be @('c3', 'c1', 'c2')
+    }
+    It 'leaves a connection that is not named after the named ones, and ignores an unknown name' {
+        Set-UiCustomOrder @('c3', 'nope')
+        @((Get-UiModel).Custom).Name | Should -Be @('c3', 'c1', 'c2')
+    }
+    It 'changes the signature when a connection is hidden' {
+        $before = Get-UiSignature (Get-UiModel)
+        Set-UiCustomHidden 'c1' $true
+        Get-UiSignature (Get-UiModel) | Should -Not -Be $before
+    }
+}
+
+Describe 'Move-UiListItem' {
+    It 'moves an item down, up, and nowhere' {
+        Move-UiListItem @('a', 'b', 'c', 'd') 0 2 | Should -Be @('b', 'c', 'a', 'd')
+        Move-UiListItem @('a', 'b', 'c', 'd') 3 1 | Should -Be @('a', 'd', 'b', 'c')
+        Move-UiListItem @('a', 'b', 'c') 1 1 | Should -Be @('a', 'b', 'c')
+    }
+}
+
+Describe 'Get-UiDropIndex' {
+    It 'is the row slot the middle of the dragged row is in' {
+        # rows start at 100 and are 52 apart; the middle of a row at the first place is 122
+        Get-UiDropIndex 122 100 52 4 | Should -Be 0
+        Get-UiDropIndex 160 100 52 4 | Should -Be 1
+        Get-UiDropIndex 260 100 52 4 | Should -Be 3
+    }
+    It 'stays within the list when dragged past either end' {
+        Get-UiDropIndex 0 100 52 4 | Should -Be 0
+        Get-UiDropIndex 9999 100 52 4 | Should -Be 3
+    }
+}
