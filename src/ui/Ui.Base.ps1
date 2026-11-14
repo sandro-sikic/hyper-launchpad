@@ -1,4 +1,4 @@
-﻿# Base of the Hyper-V Manager window: custom controls, data model, actions and the app loop (no layout in here).
+# Base of the Hyper-V Manager window: custom controls, data model, actions and the app loop (no layout in here).
 #
 # Model:   Hyper-V group  = VMs from Get-VM        -> buttons: Start/Connect (key 'on'), SSH ('ssh'), Stop (key 'off'), Edit
 #          Custom group   = saved connections (RDP + SSH) -> buttons: Connect ('connect' = RDP), SSH ('ssh'), Edit (Edit has Delete)
@@ -574,6 +574,54 @@ function Stop-UiVmPoller {
     if ($script:UiVmPollShell) { [void]$script:UiVmPollShell.BeginStop($null, $null) }
 }
 
+# ---------- connection poller (background thread) ----------
+
+# Starts a background runspace that checks whether the saved connections are online (Get-HvmConnectionOnline), every
+# ConnectionCheckSeconds, and keeps the latest answer in $script:UiConnPoll (a synchronized table: Active, Ready, Stamp,
+# Online), which Get-UiConnectionStates reads. It only checks while Active, which is while the window is shown: a window
+# hidden in the tray or minimized needs no checks. The first check after it was shown again starts at once.
+function Start-UiConnPoller {
+    if ($script:UiConnPoll) { return }
+    $state = [hashtable]::Synchronized(@{ Stop = $false; Active = $false; Ready = $false; Stamp = $null; Online = @{} })
+    $shell = [powershell]::Create()
+    [void]$shell.AddScript({
+        param($root, $state, $configFile)
+        . (Join-Path $root 'HyperVManager.Platform.ps1')
+        . (Join-Path $root 'HyperVManager.Core.ps1')
+        $wasActive = $false
+        while (-not $state.Stop) {
+            $seconds = 0
+            if ($state.Active) {
+                try {
+                    if (-not $wasActive) { $state.Ready = $false; $state.Online = @{} }       # an answer from before the window was hidden is stale
+                    $cfg = Get-HvmConfig $configFile
+                    $seconds = [int]$cfg.ConnectionCheckSeconds
+                    if ($seconds -gt 0) {
+                        $state.Online = Get-HvmConnectionOnline @((Read-HvmConfigFile $configFile).Connections) ([int]$cfg.SshPort)
+                        $state.Stamp = Get-Date; $state.Ready = $true
+                    } else { $state.Ready = $false }
+                } catch { }
+            }
+            $wasActive = [bool]$state.Active
+            $waitMs = if ($seconds -gt 0) { $seconds * 1000 } else { 500 }
+            for ($i = 0; $i -lt ($waitMs / 100) -and -not $state.Stop -and ([bool]$state.Active -eq $wasActive); $i++) { Start-Sleep -Milliseconds 100 }
+        }
+    }).AddArgument($script:UiRoot).AddArgument($state).AddArgument($script:UiConfig)
+    $script:UiConnPollShell = $shell
+    $script:UiConnPollHandle = $shell.BeginInvoke()
+    $script:UiConnPoll = $state
+}
+
+# Tells the poller whether the window can be seen (shown, not minimized)
+function Set-UiConnPollActive {
+    if ($script:UiConnPoll -and $script:UiForm) { $script:UiConnPoll.Active = ($script:UiForm.Visible -and $script:UiForm.WindowState -ne 'Minimized') }
+}
+
+function Stop-UiConnPoller {
+    if ($script:UiConnPoll) { $script:UiConnPoll.Stop = $true }
+    if ($script:UiConnPollShell) { [void]$script:UiConnPollShell.BeginStop($null, $null) }
+}
+
 # ---------- app loop ----------
 
 function Update-Ui([switch]$Force) {
@@ -627,6 +675,7 @@ function Start-UiApp($Form, [string]$Shot) {
         if ($script:UiTick % 2 -eq 0 -and $script:UiForm.Visible) { Update-UiThumbs }   # live previews refresh every ~3 s, not while hidden in the tray
     })
     $Form.Add_Shown({
+        Set-UiConnPollActive
         Update-Ui -Force
         $script:UiTimer.Start()
         if ($script:UiShot) {
@@ -647,7 +696,9 @@ function Start-UiApp($Form, [string]$Shot) {
             $script:ShotTimer.Start()
         }
     })
-    $Form.Add_FormClosed({ $script:UiTimer.Stop(); Stop-UiVmPoller; foreach ($j in $script:UiJobs.Values) { Remove-Job $j -Force } })
-    if (-not $Shot) { Start-UiVmPoller }      # the screenshot mode asks Hyper-V directly, so its picture never shows "Loading"
+    $Form.Add_FormClosed({ $script:UiTimer.Stop(); Stop-UiVmPoller; Stop-UiConnPoller; foreach ($j in $script:UiJobs.Values) { Remove-Job $j -Force } })
+    if (-not $Shot) { Start-UiVmPoller; Start-UiConnPoller }      # the screenshot mode asks Hyper-V directly, so its picture never shows "Loading"
+    $Form.Add_VisibleChanged({ Set-UiConnPollActive })      # hidden in the tray or minimized: no connection checks
+    $Form.Add_Resize({ Set-UiConnPollActive })
     [System.Windows.Forms.Application]::Run($Form)
 }

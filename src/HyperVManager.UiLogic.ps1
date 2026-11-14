@@ -68,6 +68,22 @@ function Get-UiVmSnapshot {
 }
 $script:UiVmPollMaxAge = 15       # seconds after which a snapshot (or a poller that never answers) counts as dead
 
+# Which saved connections answered the latest check of the connection poller (Start-UiConnPoller): a table of
+# name -> $true / $false. Empty (so every connection is "unknown") with no poller, before its first answer, or when the
+# answer is too old to trust (the poller died, or the window was hidden and has not checked again yet).
+function Get-UiConnectionStates {
+    $poll = $script:UiConnPoll
+    if ($poll -and $poll.Ready -and $poll.Stamp -and ((Get-Date) - $poll.Stamp).TotalSeconds -lt $script:UiConnPollMaxAge) { return $poll.Online }
+    @{}
+}
+$script:UiConnPollMaxAge = 30
+
+# What a connection card says under its name: the address, led by "Online" or "Offline" once that is known
+function Get-UiDetailText($Item) {
+    if ($Item.Kind -ne 'rdp' -or $null -eq $Item.Online) { return "$($Item.Detail)" }
+    "$(if ($Item.Online) { 'Online' } else { 'Offline' }) $([char]0x00B7) $($Item.Detail)"
+}
+
 function Get-UiModel {
     $hv = @(); $err = $null; $loading = $false
     $file = Read-HvmConfigFile $script:UiConfig
@@ -90,10 +106,12 @@ function Get-UiModel {
         $i.Busy = $i.BusyOn -or $i.BusySsh -or $i.BusyOff
         if ($i.Busy) { $i.Status = Get-UiJobStatus $i.Name }
     }
+    $states = Get-UiConnectionStates
     $global = Get-HvmConfig $script:UiConfig        # the sharing options of a connection that has not set them yet follow the Settings page
     $cu = @(@($file.Connections) | ForEach-Object {
         [pscustomobject]@{
             Kind = 'rdp'; Name = "$($_.Name)"; State = 'RDP/SSH'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
+            Online = $(if ($states.ContainsKey("$($_.Name)")) { [bool]$states["$($_.Name)"] } else { $null })
             Port = $(if ($_.Port) { [int]$_.Port } else { 0 }); KeyFile = "$($_.KeyFile)"
             Fullscreen = if ($null -ne $_.Fullscreen) { [bool]$_.Fullscreen } else { $true }
             Multimon   = if ($null -ne $_.Multimon)   { [bool]$_.Multimon }   else { $true }
@@ -113,7 +131,7 @@ function Get-UiSignature($Model) {
     # the status text is left out on purpose: it changes every few seconds while a job waits, and a changed signature
     # rebuilds the whole list (a flash). The window updates that text in place instead (Update-Live).
     ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Hidden)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)" }) -join ';') + '#' +
-    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)" }) -join ';') + '#' + $Model.Error + '#' + $Model.Loading
+    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)|$($_.Online)" }) -join ';') + '#' + $Model.Error + '#' + $Model.Loading
 }
 
 # The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect (RDP) + SSH + Edit (Edit also holds Delete)

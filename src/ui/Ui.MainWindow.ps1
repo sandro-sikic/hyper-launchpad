@@ -264,8 +264,8 @@ function Render($m) {
             $c.BackColor = $T.Back; $c.Fill = $T.Surface; $c.BorderColor = $T.Border; $c.Radius = $T.RadiusCard
             $place = switch ($it.State) { 'Running' { 'No signal' } default { $it.State } }     # Off / RDP/SSH show their own name
             $c.Controls.Add((New-MainThumb $it 12 12 112 72 $place))
-            $dotColor = if ($it.State -eq 'Running') { $T.Run } elseif ($it.State -in 'Off', 'RDP', 'SSH', 'RDP/SSH') { $T.Off } else { $T.Warn }
-            $dot = if ($it.Kind -eq 'hv') { [string][char]0x25CF } else { [string][char]0x25CB }
+            $dotColor = if ($it.State -eq 'Running' -or $it.Online) { $T.Run } elseif ($it.State -in 'Off', 'RDP', 'SSH', 'RDP/SSH') { $T.Off } else { $T.Warn }
+            $dot = if ($it.Kind -eq 'hv' -or $it.Online) { [string][char]0x25CF } else { [string][char]0x25CB }
             $c.Controls.Add((New-UiLabel $dot 136 11 16 22 $script:MfDot $dotColor $T.Surface))
             $c.Controls.Add((New-UiLabel $it.Name 152 11 ($W - 152 - 12) 22 $script:MfName $T.Text $T.Surface))
             if ($it.Kind -eq 'hv' -and $it.Busy) {       # what a running Start / SSH / Stop is doing right now (kept current by Update-Live)
@@ -276,7 +276,7 @@ function Render($m) {
             } elseif ($it.Kind -eq 'hv' -and (Get-MainVmStat $it)) {
                 $c.Controls.Add((New-MainStat $it 152 33 ($W - 152 - 12) 18))
             } else {
-                $c.Controls.Add((New-UiLabel $it.Detail 152 33 ($W - 152 - 12) 18 $script:MfSmall $T.Muted $T.Surface))
+                $c.Controls.Add((New-UiLabel (Get-UiDetailText $it) 152 33 ($W - 152 - 12) 18 $script:MfSmall $T.Muted $T.Surface))
             }
             $a = @(Get-UiRowActions $it)
             $bx = 136; $gap = 6; $bw = [int](($W - 12 - $bx - ($a.Count - 1) * $gap) / $a.Count)
@@ -328,6 +328,9 @@ $script:MSettingGroups = @(
         @{ Key = 'SshPort'; Type = 'number'; Min = 1; Max = 65535; Label = 'Port'; Desc = 'Default SSH port, normally 22.' },
         @{ Key = 'SshKeyFile'; Type = 'text'; Label = 'Private key file'; Desc = 'Optional key passed to ssh -i. Leave empty to use your default keys or ssh-agent.' },
         @{ Key = 'SshForwardAgent'; Type = 'toggle'; Label = 'Forward my ssh-agent (-A)'; Desc = 'Lets the remote host use your ssh-agent, and so your keys, to log in onward. The key itself is never copied. Only for hosts you trust. A VM or connection can override it (Edit).' }
+    ) },
+    @{ Title = 'Custom connections'; Items = @(
+        @{ Key = 'ConnectionCheckSeconds'; Type = 'number'; Min = 0; Max = 3600; Label = 'Check if online every (seconds)'; Desc = 'How often the saved connections are checked for answering on their Remote Desktop or SSH port, while the window is shown. Nothing is checked while it is hidden in the tray or minimized. 0 turns the check off.' }
     ) },
     @{ Title = 'Remote Desktop'; Items = @(
         @{ Key = 'RdpUser'; Type = 'text'; Label = 'User name'; Desc = 'Pre-filled user name. Leave empty to be asked each time.' },

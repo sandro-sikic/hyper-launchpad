@@ -20,6 +20,7 @@ BeforeEach {
     Remove-Item $script:UiConfig -ErrorAction SilentlyContinue
     $script:UiJobs = @{}
     $script:UiVmPoll = $null
+    $script:UiConnPoll = $null
 }
 
 Describe 'Get-UiEmptyText' {
@@ -128,6 +129,14 @@ Describe 'Get-UiModel' {
         $c1.Drives | Should -Be 'D:'
         $c1.ForwardAgent | Should -BeFalse
     }
+    It 'adds whether a connection is online, and leaves it unknown when there is no answer for it' {
+        $script:UiConnPoll = @{ Ready = $true; Stamp = Get-Date; Online = @{ c1 = $true } }
+        $m = Get-UiModel
+        ($m.Custom | Where-Object Name -eq 'c1').Online | Should -BeTrue
+        ($m.Custom | Where-Object Name -eq 'c2').Online | Should -BeNullOrEmpty
+        $script:UiConnPoll = @{ Ready = $true; Stamp = Get-Date; Online = @{ c1 = $false } }
+        ((Get-UiModel).Custom | Where-Object Name -eq 'c1').Online | Should -BeFalse
+    }
     It 'lets a connection that has not set an option follow the Settings page' {
         $c2 = (Get-UiModel).Custom | Where-Object Name -eq 'c2'
         $c2.Port | Should -Be 0; $c2.KeyFile | Should -Be ''
@@ -137,6 +146,32 @@ Describe 'Get-UiModel' {
         $c2.Smartcards | Should -BeFalse; $c2.Webauthn | Should -BeFalse
         $c2.Drives | Should -Be 'C:'               # from the Settings page
         $c2.ForwardAgent | Should -BeTrue          # from the Settings page
+    }
+}
+
+Describe 'Get-UiConnectionStates' {
+    It 'is empty without a poller, before its first answer and for a stale answer' {
+        (Get-UiConnectionStates).Count | Should -Be 0
+        $script:UiConnPoll = @{ Ready = $false; Stamp = $null; Online = @{ a = $true } }
+        (Get-UiConnectionStates).Count | Should -Be 0
+        $script:UiConnPoll = @{ Ready = $true; Stamp = (Get-Date).AddSeconds(-($script:UiConnPollMaxAge + 5)); Online = @{ a = $true } }
+        (Get-UiConnectionStates).Count | Should -Be 0
+    }
+    It 'gives the latest answer of the poller' {
+        $script:UiConnPoll = @{ Ready = $true; Stamp = Get-Date; Online = @{ a = $true; b = $false } }
+        $s = Get-UiConnectionStates
+        $s['a'] | Should -BeTrue; $s['b'] | Should -BeFalse
+    }
+}
+
+Describe 'Get-UiDetailText' {
+    It 'leads the address of a connection with its state once that is known' {
+        Get-UiDetailText ([pscustomobject]@{ Kind = 'rdp'; Detail = 'h'; Online = $true }) | Should -Be ('Online ' + [char]0x00B7 + ' h')
+        Get-UiDetailText ([pscustomobject]@{ Kind = 'rdp'; Detail = 'h'; Online = $false }) | Should -Be ('Offline ' + [char]0x00B7 + ' h')
+    }
+    It 'is just the detail while the state is unknown, and for a VM' {
+        Get-UiDetailText ([pscustomobject]@{ Kind = 'rdp'; Detail = 'h'; Online = $null }) | Should -Be 'h'
+        Get-UiDetailText ([pscustomobject]@{ Kind = 'hv'; Detail = 'd' }) | Should -Be 'd'
     }
 }
 
@@ -151,6 +186,8 @@ Describe 'Get-UiSignature' {
         }
         $m = [pscustomobject]@{ HyperV = $base.HyperV; Custom = @([pscustomobject]@{ Name = 'c'; Address = 'h'; User = ''; Port = 22; KeyFile = '' }); Error = $null }
         Get-UiSignature $m | Should -Not -Be $same
+        $m = [pscustomobject]@{ HyperV = $base.HyperV; Custom = @([pscustomobject]@{ Name = 'c'; Address = 'h'; User = ''; Port = 0; KeyFile = ''; Online = $true }); Error = $null }
+        Get-UiSignature $m | Should -Not -Be $same          # a connection going online or offline redraws its card
         $m = [pscustomobject]@{ HyperV = $base.HyperV; Custom = $base.Custom; Error = 'e' }
         Get-UiSignature $m | Should -Not -Be $same
         $m = [pscustomobject]@{ HyperV = $base.HyperV; Custom = $base.Custom; Error = $null; Loading = $true }

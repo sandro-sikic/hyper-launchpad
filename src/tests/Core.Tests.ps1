@@ -402,6 +402,47 @@ Describe 'Test-HvmTcpPort' {
     }
 }
 
+Describe 'Get-HvmConnectionOnline' {
+    BeforeEach {
+        $script:open = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $script:open.Start()
+        $script:openPort = $script:open.LocalEndpoint.Port
+        $closed = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $closed.Start()
+        $script:closedPort = $closed.LocalEndpoint.Port; $closed.Stop()
+    }
+    AfterEach { $script:open.Stop() }
+    It 'is online when the SSH port of the connection answers, and offline when nothing does' {
+        $conns = @([pscustomobject]@{ Name = 'up'; Address = '127.0.0.1'; Port = $script:openPort },
+                   [pscustomobject]@{ Name = 'down'; Address = '127.0.0.1'; Port = $script:closedPort })
+        $r = Get-HvmConnectionOnline $conns 22 $script:closedPort 2000
+        $r['up'] | Should -BeTrue
+        $r['down'] | Should -BeFalse
+    }
+    It 'is online when only the Remote Desktop port answers' {
+        $r = Get-HvmConnectionOnline @([pscustomobject]@{ Name = 'rdp'; Address = '127.0.0.1'; Port = $script:closedPort }) 22 $script:openPort 2000
+        $r['rdp'] | Should -BeTrue
+    }
+    It 'uses the default SSH port for a connection without its own' {
+        $r = Get-HvmConnectionOnline @([pscustomobject]@{ Name = 'd'; Address = '127.0.0.1'; Port = 0 }) $script:openPort $script:closedPort 2000
+        $r['d'] | Should -BeTrue
+    }
+    It 'tries one port once when both ports are the same' {
+        $r = Get-HvmConnectionOnline @([pscustomobject]@{ Name = 's'; Address = '127.0.0.1'; Port = $script:openPort }) 22 $script:openPort 2000
+        $r['s'] | Should -BeTrue
+    }
+    It 'is offline for an address that cannot be used, and still answers for the others' {
+        $conns = @([pscustomobject]@{ Name = 'bad'; Address = ''; Port = 0 },
+                   [pscustomobject]@{ Name = 'nohost'; Address = 'no such host.invalid'; Port = 0 },
+                   [pscustomobject]@{ Name = 'up'; Address = '127.0.0.1'; Port = $script:openPort })
+        $r = Get-HvmConnectionOnline $conns 22 $script:closedPort 2000
+        $r['bad'] | Should -BeFalse
+        $r['nohost'] | Should -BeFalse
+        $r['up'] | Should -BeTrue
+    }
+    It 'is an empty table without connections' {
+        (Get-HvmConnectionOnline @()).Count | Should -Be 0
+    }
+}
+
 Describe 'Get-HvmAppPath' {
     It 'reads the default value of the machine entry and strips quotes' {
         Mock Get-ItemProperty { if ($LiteralPath -like 'HKLM:*') { [pscustomobject]@{ '(default)' = '"C:\Apps\x.exe"' } } }

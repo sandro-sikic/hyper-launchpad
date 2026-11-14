@@ -55,6 +55,7 @@ function Get-HvmDefaultConfig {
         RdpHighAudio          = $true
         PreLaunchTimeoutSeconds = 300      # a pre-launch script that runs longer than this is stopped and the start is cancelled
         RequireSecurePreLaunch = $false    # only run a pre-launch script that non-administrators cannot change (the app runs as administrator)
+        ConnectionCheckSeconds = 5         # how often saved connections are checked for being online while the window is shown (0 = never)
         TrayHintShown         = $false     # the window sets this to true once it has shown "still running in the tray"; set it back to false to see that notice again
         # not stored in the Settings section:
         ConfigFile            = (Get-HvmConfigPath)
@@ -184,6 +185,30 @@ function Test-HvmTcpPort([string]$Address, [int]$Port, [int]$TimeoutMs = 1000) {
     try {
         return ($tcp.ConnectAsync($Address, $Port).Wait($TimeoutMs) -and $tcp.Connected)
     } catch { return $false } finally { $tcp.Close() }
+}
+
+# Which saved connections are online: a connection is online when its Remote Desktop port or its SSH port (its own, or
+# the default one) accepts a connection. A ping is not used, because many hosts and firewalls do not answer it. All the
+# ports of all connections are tried at the same time, so one host that does not answer only costs one timeout.
+# Returns a table of connection name -> $true / $false.
+function Get-HvmConnectionOnline($Connections, [int]$DefaultSshPort = 22, [int]$RdpPort = 3389, [int]$TimeoutMs = 1500) {
+    $probes = @(foreach ($c in @($Connections)) {
+        $sshPort = if ($c.Port) { [int]$c.Port } else { $DefaultSshPort }
+        foreach ($port in @($RdpPort, $sshPort | Select-Object -Unique)) {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $task = try { $tcp.ConnectAsync("$($c.Address)", [int]$port) } catch { $null }      # an empty or impossible address
+            [pscustomobject]@{ Name = "$($c.Name)"; Tcp = $tcp; Task = $task }
+        }
+    })
+    $tasks = @($probes | Where-Object { $_.Task } | ForEach-Object { $_.Task })
+    if ($tasks.Count) { try { [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]$tasks, $TimeoutMs) } catch { } }   # a host that cannot be found fails its task
+    $online = @{}
+    foreach ($p in $probes) {
+        if (-not $online.ContainsKey($p.Name)) { $online[$p.Name] = $false }
+        if ($p.Task -and $p.Task.Status -eq 'RanToCompletion' -and $p.Tcp.Connected) { $online[$p.Name] = $true }
+        $p.Tcp.Dispose()
+    }
+    $online
 }
 
 # Refuses passwordless Remote Desktop when the VM can be reached from the network

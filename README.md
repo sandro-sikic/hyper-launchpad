@@ -7,7 +7,10 @@ A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines
   driver, Remote Desktop tweaks) while the VM is off, boots it, then attaches with Remote Desktop, SSH or the Hyper-V
   console. A checklist button next to the settings gear chooses which VMs are shown.
 - **Custom connections:** saved Remote Desktop / SSH hosts with their own screen, sharing (clipboard, microphone,
-  printers, drives, ...) and SSH (port, key, agent forwarding) options.
+  printers, drives, ...) and SSH (port, key, agent forwarding) options. Each shows whether it is online: a green dot and
+  "Online" when its Remote Desktop port or SSH port answers, "Offline" otherwise. This is checked in the background every
+  5 seconds (*Settings > Custom connections*, 0 turns it off), and only while the window is shown, not while it is hidden
+  in the tray or minimized.
 - **SSH:** opens in the terminal chosen in Settings (Windows Terminal, Command Prompt, PowerShell, WezTerm, ...).
 - **System tray:** closing the window only hides it; right-click the tray icon and choose Quit to exit.
 
