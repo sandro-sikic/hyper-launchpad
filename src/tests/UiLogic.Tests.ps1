@@ -164,17 +164,6 @@ Describe 'Get-UiConnectionStates' {
     }
 }
 
-Describe 'Get-UiDetailText' {
-    It 'leads the address of a connection with its state once that is known' {
-        Get-UiDetailText ([pscustomobject]@{ Kind = 'rdp'; Detail = 'h'; Online = $true }) | Should -Be ('Online ' + [char]0x00B7 + ' h')
-        Get-UiDetailText ([pscustomobject]@{ Kind = 'rdp'; Detail = 'h'; Online = $false }) | Should -Be ('Offline ' + [char]0x00B7 + ' h')
-    }
-    It 'is just the detail while the state is unknown, and for a VM' {
-        Get-UiDetailText ([pscustomobject]@{ Kind = 'rdp'; Detail = 'h'; Online = $null }) | Should -Be 'h'
-        Get-UiDetailText ([pscustomobject]@{ Kind = 'hv'; Detail = 'd' }) | Should -Be 'd'
-    }
-}
-
 Describe 'Get-UiSignature' {
     It 'changes when anything the window shows changes' {
         $base = [pscustomobject]@{ HyperV = @(New-HvItem @{ Name = 'a' }); Custom = @([pscustomobject]@{ Name = 'c'; Address = 'h'; User = ''; Port = 0; KeyFile = '' }); Error = $null }

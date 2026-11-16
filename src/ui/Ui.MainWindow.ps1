@@ -356,7 +356,7 @@ function Render($m) {
             } elseif ($it.Kind -eq 'hv' -and (Get-MainVmStat $it)) {
                 $c.Controls.Add((New-MainStat $it 152 33 ($W - 152 - 12) 18))
             } else {
-                $c.Controls.Add((New-UiLabel (Get-UiDetailText $it) 152 33 ($W - 152 - 12) 18 $script:MfSmall $T.Muted $T.Surface))
+                $c.Controls.Add((New-UiLabel $it.Detail 152 33 ($W - 152 - 12) 18 $script:MfSmall $T.Muted $T.Surface))
             }
             $a = @(Get-UiRowActions $it)
             $bx = 136; $gap = 6; $bw = [int](($W - 12 - $bx - ($a.Count - 1) * $gap) / $a.Count)

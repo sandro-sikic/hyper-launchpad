@@ -10,8 +10,8 @@ A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines
   or hide it, and drag a row by its handle (or anywhere on it but the checkbox) to put it in another place. The order is
   kept for each group, in `config.json`. Click the button again to leave the edit mode.
 - **Custom connections:** saved Remote Desktop / SSH hosts with their own screen, sharing (clipboard, microphone,
-  printers, drives, ...) and SSH (port, key, agent forwarding) options. Each shows whether it is online: a green dot and
-  "Online" when its Remote Desktop port or SSH port answers, "Offline" otherwise. This is checked in the background every
+  printers, drives, ...) and SSH (port, key, agent forwarding) options. Each shows whether it is online with its
+  status dot: green when its Remote Desktop port or SSH port answers, grey otherwise. This is checked in the background every
   5 seconds (*Settings > Custom connections*, 0 turns it off), and only while the window is shown, not while it is hidden
   in the tray or minimized.
 - **SSH:** opens in the terminal chosen in Settings (Windows Terminal, Command Prompt, PowerShell, WezTerm, ...).

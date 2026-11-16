@@ -94,12 +94,6 @@ function Get-UiConnectionStates {
 }
 $script:UiConnPollMaxAge = 30
 
-# What a connection card says under its name: the address, led by "Online" or "Offline" once that is known
-function Get-UiDetailText($Item) {
-    if ($Item.Kind -ne 'rdp' -or $null -eq $Item.Online) { return "$($Item.Detail)" }
-    "$(if ($Item.Online) { 'Online' } else { 'Offline' }) $([char]0x00B7) $($Item.Detail)"
-}
-
 # The VMs the user has put in an order first (by that order), the rest after them in the order they came in
 function Sort-UiByOrder($Items, $Order) {
     $items = @($Items)
