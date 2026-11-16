@@ -153,8 +153,9 @@ Describe 'Update-HvmConfigFile' {
             Add-Type -TypeDefinition @'
 using System.Threading;
 public static class HvmAbandonLock {
+    static Mutex keep;      // kept alive: if the garbage collector closed the handle, the lock would vanish instead of being abandoned
     public static void Take(string name) {
-        Thread t = new Thread(delegate() { Mutex m = new Mutex(false, name); m.WaitOne(); });
+        Thread t = new Thread(delegate() { keep = new Mutex(false, name); keep.WaitOne(); });
         t.Start(); t.Join();
     }
 }
