@@ -62,7 +62,7 @@ function Protect-Folder([string]$Path) {
     }
 }
 
-$runtime = @('Hyper-V Manager.bat', 'README.md')                  # the program itself is the src folder, without its tests and tools
+$runtime = @('Hyper-V Manager.exe', 'Hyper-V Manager.bat', 'README.md')                  # the program itself is the src folder, without its tests and tools
 $srcFiles = @('HyperVManager.ps1', 'HyperVManager.Core.ps1', 'HyperVManager.Platform.ps1', 'HyperVManager.UiLogic.ps1')
 Write-Host "Installing to $InstallDir ..."
 if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
@@ -98,7 +98,7 @@ if (-not $NoShortcut) {
     New-Item -ItemType Directory -Path $ShortcutDir -Force | Out-Null
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut((Join-Path $ShortcutDir 'Hyper-V Manager.lnk'))
-    $link.TargetPath = Join-Path $InstallDir 'Hyper-V Manager.bat'
+    $link.TargetPath = Join-Path $InstallDir $(if (Test-Path -LiteralPath (Join-Path $InstallDir 'Hyper-V Manager.exe')) { 'Hyper-V Manager.exe' } else { 'Hyper-V Manager.bat' })
     $link.WorkingDirectory = $InstallDir
     $link.Description = 'Hyper-V Manager'
     $link.IconLocation = (Join-Path $InstallDir 'src\assets\icon.ico') + ',0'

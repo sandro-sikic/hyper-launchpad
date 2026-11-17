@@ -25,7 +25,12 @@ A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines
 
 ## Running it
 
-Double-click `Hyper-V Manager.bat`. Starting it again brings the running window to the front.
+Double-click `Hyper-V Manager.exe` (or `Hyper-V Manager.bat`, which does the same). Starting it again brings the running
+window to the front.
+
+To make a shortcut with the app icon (Desktop, taskbar, Start), make it from `Hyper-V Manager.exe`: a shortcut to the
+`.bat` always shows the generic batch-file icon. The `.exe` is only a launcher; it starts `src\HyperVManager.ps1` and
+must stay next to the `src` folder. Rebuild it after changing the icon with `src\tools\Build-Launcher.ps1`.
 
 ## Settings and data
 
@@ -72,7 +77,7 @@ All tests must pass and coverage of `HyperVManager.Core.ps1`, `HyperVManager.Pla
 
 ## Layout
 
-The repository root holds only `Hyper-V Manager.bat` (the launcher), this README, `config.json` (your settings,
+The repository root holds only `Hyper-V Manager.exe` and `.bat` (the launchers), this README, `config.json` (your settings,
 not committed), the git files (`.gitignore`, `.gitattributes`, `.githooks\`) and the `src` folder:
 
 | Path (in `src\`) | What it is |
@@ -83,5 +88,6 @@ not committed), the git files (`.gitignore`, `.gitattributes`, `.githooks\`) and
 | `HyperVManager.UiLogic.ps1` | the window's logic without Windows Forms: model, buttons, validation |
 | `ui\Ui.Base.ps1`, `ui\Ui.MainWindow.ps1` | controls, background jobs, the window, Settings and the edit dialogs |
 | `assets\icon.ico` | the app icon (`tools\New-AppIcon.ps1` draws it) |
-| `tools\` | install, uninstall and icon scripts |
+| `launcher\Launcher.cs` | the source of `Hyper-V Manager.exe` (`tools\Build-Launcher.ps1` builds it) |
+| `tools\` | install, uninstall, icon and launcher scripts |
 | `tests\` | Pester tests |
