@@ -6,6 +6,8 @@ A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines
   Start runs the VM's pre-launch script, prepares GPU pass-through (GPU partition adapter, a copy of the host GPU
   driver, Remote Desktop tweaks) while the VM is off, boots it, then attaches with Remote Desktop, SSH or the Hyper-V
   console. A checklist button next to the settings gear chooses which VMs are shown.
+  Each VM has its own Remote Desktop options in its Edit window, like a saved connection: the user, full screen, all
+  monitors, and what is shared (clipboard, microphone, printers, smart cards, security keys, drives).
 - **Edit mode:** the button next to the settings gear turns the list into rows. Tick or untick a VM or connection to show
   or hide it, and drag a row by its handle (or anywhere on it but the checkbox) to put it in another place. The order is
   kept for each group, in `config.json`. Click the button again to leave the edit mode.
@@ -41,7 +43,7 @@ you can also edit it by hand while the app is closed.
 |---------------|---------------|
 | `Version`     | the file format version |
 | `Settings`    | every tunable value (GPU filter, Remote Desktop options, SSH defaults and terminal, timeouts, ...) |
-| `Vms`         | per VM: `PreLaunchScript`, `Gpu` switch, `SshUser`/`SshPort`/`SshKeyFile`/`SshForwardAgent`, `Hidden` |
+| `Vms`         | per VM: `PreLaunchScript`, `Gpu` switch, `SshUser`/`SshPort`/`SshKeyFile`/`SshForwardAgent`, the Remote Desktop options (`RdpUser`, `Fullscreen`, `Multimon`, `Clipboard`, `Microphone`, `Printers`, `Smartcards`, `Webauthn`, `Drives`), `Hidden`, `Order` |
 | `Connections` | the saved custom connections |
 | `GpuCache`    | the host GPU driver file scan, refreshed when the driver changes |
 

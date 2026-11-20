@@ -439,10 +439,7 @@ function Connect-UiCustomSsh($Item) {
 
 function Connect-UiCustom($Item) {
     $cfg = Get-HvmConfig $script:UiConfig          # Settings page values (font smoothing, 60 fps, audio, signing, ...)
-    $cfg.RdpUser = "$($Item.User)"
-    $cfg.RdpFullscreen = [bool]$Item.Fullscreen; $cfg.RdpMultimon = [bool]$Item.Multimon; $cfg.RdpClipboard = [bool]$Item.Clipboard
-    $cfg.RdpMicrophone = [bool]$Item.Microphone; $cfg.RdpPrinters = [bool]$Item.Printers
-    $cfg.RdpSmartcards = [bool]$Item.Smartcards; $cfg.RdpWebauthn = [bool]$Item.Webauthn; $cfg.RdpDrives = "$($Item.Drives)"
+    Set-HvmRdpOptions $cfg "$($Item.User)" $Item        # the user, screen and sharing of this connection
     $file = Join-Path $env:TEMP ('RDP-' + ($Item.Name -replace '[^\w\.-]', '_') + '.rdp')
     # remote hosts: keep Windows' normal certificate check instead of the local-VM "connect anyway" level
     Get-HvmRdpLines $Item.Address $cfg | Where-Object { $_ -notmatch '^authentication level' } |

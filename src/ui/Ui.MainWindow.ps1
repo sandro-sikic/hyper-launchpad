@@ -413,20 +413,10 @@ $script:MSettingGroups = @(
         @{ Key = 'ConnectionCheckSeconds'; Type = 'number'; Min = 0; Max = 3600; Label = 'Check if online every (seconds)'; Desc = 'How often the saved connections are checked for answering on their Remote Desktop or SSH port, while the window is shown. Nothing is checked while it is hidden in the tray or minimized. 0 turns the check off.' }
     ) },
     @{ Title = 'Remote Desktop'; Items = @(
-        @{ Key = 'RdpUser'; Type = 'text'; Label = 'User name'; Desc = 'Pre-filled user name. Leave empty to be asked each time.' },
-        @{ Key = 'RdpFullscreen'; Type = 'toggle'; Label = 'Full screen'; Desc = '' },
-        @{ Key = 'RdpMultimon'; Type = 'toggle'; Label = 'Use all monitors'; Desc = '' },
         @{ Key = 'RdpFontSmoothing'; Type = 'toggle'; Label = 'Smooth fonts'; Desc = '' },
         @{ Key = 'Rdp60Fps'; Type = 'toggle'; Label = 'Smooth 60 fps display'; Desc = 'Sets the desktop frame rate inside the VM to 60 fps.' },
-        @{ Key = 'RdpHighAudio'; Type = 'toggle'; Label = 'High quality audio'; Desc = '' }
-    ) },
-    @{ Title = 'Sharing with the VM'; Items = @(
-        @{ Key = 'RdpClipboard'; Type = 'toggle'; Label = 'Clipboard'; Desc = '' },
-        @{ Key = 'RdpMicrophone'; Type = 'toggle'; Label = 'Microphone'; Desc = '' },
-        @{ Key = 'RdpPrinters'; Type = 'toggle'; Label = 'Printers'; Desc = '' },
-        @{ Key = 'RdpSmartcards'; Type = 'toggle'; Label = 'Smart cards'; Desc = '' },
-        @{ Key = 'RdpWebauthn'; Type = 'toggle'; Label = 'Security keys (WebAuthn)'; Desc = '' },
-        @{ Key = 'RdpDrives'; Type = 'text'; Label = 'Drives to share'; Desc = 'Drive letters shared with the VM, for example C:;D: . Leave empty to share none.' }
+        @{ Key = 'RdpHighAudio'; Type = 'toggle'; Label = 'High quality audio'; Desc = '' },
+        @{ Key = 'RdpPerVmNote'; Type = 'info'; Label = 'Per VM and connection'; Desc = 'The user name, full screen, all monitors and what is shared (clipboard, microphone, printers, smart cards, security keys, drives) are set in the Edit window of each VM and each connection.' }
     ) },
     @{ Title = 'Security'; Items = @(
         @{ Key = 'RdpSign'; Type = 'toggle'; Label = 'Sign the Remote Desktop file'; Desc = 'Signs the connection file with a local certificate so Windows skips its security prompt.' },
@@ -841,11 +831,50 @@ function Add-MainTogglePair($Dialog, [string]$LeftText, $Left, [string]$RightTex
     $a, $b
 }
 
+# The Remote Desktop options of an edit dialog, from a divider down: full screen and all monitors, then what is shared
+# with the remote computer (clipboard, microphone, printers, smart cards, security keys) and the drives to share.
+# $Options has Fullscreen, Multimon, Clipboard, Microphone, Printers, Smartcards, Webauthn and Drives. Moves $Y down
+# below the fields and returns them, to be read with Get-MainRdpValues.
+function Add-MainRdpFields($Dialog, [ref]$Y, $Options, [string]$ShareCaption) {
+    $x = $script:MDlg.X; $w = $script:MDlg.W; $row = $script:MDlg.Field; $tog = $script:MDlg.Toggle; $pad = $script:MDlg.Pad
+    Add-MainDivider $Dialog $Y.Value; $Y.Value += $pad
+    $tFull, $tMulti = Add-MainTogglePair $Dialog 'Full screen' $Options.Fullscreen 'All monitors' $Options.Multimon $Y.Value; $Y.Value += $tog
+    Add-MainDivider $Dialog $Y.Value; $Y.Value += $pad
+    Add-MainCaption $Dialog $ShareCaption $Y.Value; $Y.Value += 28
+    $tClip, $tMic = Add-MainTogglePair $Dialog 'Clipboard' $Options.Clipboard 'Microphone' $Options.Microphone $Y.Value; $Y.Value += $tog
+    $tPrint, $tCards = Add-MainTogglePair $Dialog 'Printers' $Options.Printers 'Smart cards' $Options.Smartcards $Y.Value; $Y.Value += $tog
+    $tKeys = New-MainToggle 'Security keys' $x $Y.Value ([int](($w - 8) / 2)) ([bool]$Options.Webauthn); $Dialog.Controls.Add($tKeys); $Y.Value += $tog + 8
+    $boxDrives = Add-MainTextRow $Dialog 'Drives to share (for example C:;D:)' "$($Options.Drives)" $Y.Value; $Y.Value += $row
+    [pscustomobject]@{ Fullscreen = $tFull; Multimon = $tMulti; Clipboard = $tClip; Microphone = $tMic; Printers = $tPrint; Smartcards = $tCards; Webauthn = $tKeys; Drives = $boxDrives }
+}
+
+# What the fields of Add-MainRdpFields say now, named like the options of a VM entry (RdpUser is the given user)
+function Get-MainRdpValues($Fields, [string]$User = '') {
+    [pscustomobject]@{
+        RdpUser = $User; Fullscreen = $Fields.Fullscreen.Checked; Multimon = $Fields.Multimon.Checked
+        Clipboard = $Fields.Clipboard.Checked; Microphone = $Fields.Microphone.Checked; Printers = $Fields.Printers.Checked
+        Smartcards = $Fields.Smartcards.Checked; Webauthn = $Fields.Webauthn.Checked; Drives = $Fields.Drives.Text.Trim()
+    }
+}
+
 # The Cancel and Save buttons (and Delete, when asked) at height $Y, the size of the dialog, and the cursor at the end
-# of the name. The Delete button asks first; when confirmed it closes the dialog with Tag = 'delete'.
+# of the name. The Delete button asks first; when confirmed it closes the dialog with Tag = 'delete'. A dialog taller
+# than the screen has room for keeps its buttons at the bottom and scrolls the fields above them.
 function Complete-MainDialog($Dialog, $NameBox, [int]$Y, [string]$OkText, [string]$DeleteQuestion = '') {
     $T = $script:MT; $x = $script:MDlg.X; $w = $script:MDlg.W
     $outline = if ($T.Outline) { $T.Border } else { $null }
+    $work = [System.Windows.Forms.Screen]::FromControl($script:UiForm).WorkingArea.Height
+    $maxHeight = [Math]::Max(420, $work - 110)                    # the title bar and a margin
+    $scrolls = ($Y + 38 + 22) -gt $maxHeight
+    if ($scrolls) {
+        $panel = New-Object System.Windows.Forms.Panel
+        $panel.SetBounds(0, 0, 380, $maxHeight - 70); $panel.AutoScroll = $true; $panel.BackColor = $T.Back
+        Set-MainScrollTheme $panel
+        $fields = @($Dialog.Controls | ForEach-Object { $_ })
+        foreach ($c in $fields) { $panel.Controls.Add($c) }
+        $Dialog.Controls.Add($panel)
+        $Y = $maxHeight - 60
+    }
     if ($DeleteQuestion) {
         $del = New-UiBtn 'Delete' $x $Y 100 38 $T.Surface2 $T.Warn $T.RadiusBtn $true $script:MfButton $outline $T.Back
         $del.Add_Click({
@@ -860,11 +889,11 @@ function Complete-MainDialog($Dialog, $NameBox, [int]$Y, [string]$OkText, [strin
     $cancel = New-UiBtn 'Cancel' ($x + $w - 100 - 10 - 100) $Y 100 38 $T.Surface2 $T.Text $T.RadiusBtn $true $script:MfButton $outline $T.Back
     $cancel.Add_Click({ $Dialog.DialogResult = 'Cancel'; $Dialog.Close() }.GetNewClosure())
     $Dialog.Controls.Add($cancel); $Dialog.Controls.Add($save)
-    $Dialog.ClientSize = New-Object System.Drawing.Size(380, ($Y + 38 + 22))
+    $Dialog.ClientSize = New-Object System.Drawing.Size(380, ($Y + 38 + 22))      # (the scrolling kind ends up exactly $maxHeight)
     $Dialog.Add_Shown({ $NameBox.Inner.SelectionStart = $NameBox.Inner.Text.Length; $NameBox.Inner.SelectionLength = 0 }.GetNewClosure())
 }
 
-# The dialog of a Hyper-V VM: name, pre-launch script, GPU pass-through and the SSH login
+# The dialog of a Hyper-V VM: name, pre-launch script, GPU pass-through, the Remote Desktop options and the SSH login
 function Show-UiVmDialog($Item) {
     $T = $script:MT; $x = $script:MDlg.X; $w = $script:MDlg.W; $row = $script:MDlg.Field; $pad = $script:MDlg.Pad
     $d = New-MainDialogForm "Edit $($Item.Name)"
@@ -888,6 +917,9 @@ function Show-UiVmDialog($Item) {
     $d.Controls.Add((New-UiLabel 'On: adds a GPU partition and copies the host GPU drivers into the VM before each start. Off: removes the partition and leaves the drivers alone.' ($x + 46) ($y + 30) ($w - 46) 52 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
     $y += 98
     Add-MainDivider $d $y; $y += $pad
+    $boxRdpUser = Add-MainTextRow $d 'Remote Desktop user (optional)' $s.RdpUser $y; $y += $row
+    $rdpFields = Add-MainRdpFields $d ([ref]$y) $s 'Share with the VM'
+    Add-MainDivider $d $y; $y += $pad
     $forward = if ($null -ne $s.SshForwardAgent) { [bool]$s.SshForwardAgent } else { [bool](Get-HvmConfig $script:UiConfig).SshForwardAgent }
     $sshBoxes = Add-MainSshFields $d $x $y $w $true $s.SshUser $s.SshPort $s.SshKeyFile $forward
     $d.Controls.Add((New-UiLabel 'Used by the SSH button. Empty fields fall back to the SSH settings in Settings.' $x ($y + $sshBoxes.Height) $w 36 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
@@ -899,14 +931,15 @@ function Show-UiVmDialog($Item) {
             if ($d.ShowDialog($script:UiForm) -ne 'OK') { return $false }
             $name = $boxName.Text.Trim(); $scriptPath = $boxScript.Text.Trim()
             $sshUser = $sshBoxes.User.Text.Trim(); $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
-            $problem = Get-UiVmProblem $name $Item.Name $scriptPath
+            $rdp = Get-MainRdpValues $rdpFields $boxRdpUser.Text.Trim()
+            $problem = Get-UiVmProblem $name $Item.Name $scriptPath $rdp.RdpUser $rdp.Drives
             if (-not $problem) { $problem = Get-UiSshInputProblem $sshUser $sshPort $sshKey }
             if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
             if ($name -ne $Item.Name) {
                 try { Rename-VM -Name $Item.Name -NewName $name -ErrorAction Stop }
                 catch { [void][System.Windows.Forms.MessageBox]::Show($d, "Could not rename the VM:`n$($_.Exception.Message)", $d.Text, 'OK', 'Error'); continue }
             }
-            Set-UiVmSetting $Item.Name $name $scriptPath $tGpu.Checked $sshUser $(if ($sshPort) { [int]$sshPort } else { 0 }) $sshKey $sshBoxes.Forward.Checked
+            Set-UiVmSetting $Item.Name $name $scriptPath $tGpu.Checked $sshUser $(if ($sshPort) { [int]$sshPort } else { 0 }) $sshKey $sshBoxes.Forward.Checked $rdp
             return $true
         }
     } finally { $d.Dispose() }
@@ -918,21 +951,15 @@ function Show-UiConnectionDialog($Item) {
     $T = $script:MT; $x = $script:MDlg.X; $w = $script:MDlg.W; $row = $script:MDlg.Field; $tog = $script:MDlg.Toggle; $pad = $script:MDlg.Pad
     $isNew = -not $Item
     $d = New-MainDialogForm $(if ($isNew) { 'New connection' } else { "Edit $($Item.Name)" })
-    # a new connection starts from the Settings page values; a saved one already carries its own (see Get-UiModel)
+    # a new connection starts from the defaults (and the SSH agent option of the Settings page); a saved one already carries its own (see Get-UiModel)
     $g = Get-HvmConfig $script:UiConfig
+    $rdpOptions = if ($isNew) { Get-HvmRdpDefaults } else { $Item }
     $pick = { param($saved, $fallback) if ($isNew) { $fallback } else { $saved } }
     $y = 20
     $boxName = Add-MainTextRow $d 'Name' $(if ($isNew) { '' } else { $Item.Name }) $y; $y += $row
     $boxAddr = Add-MainTextRow $d 'Address (host name or IP)' $(if ($isNew) { '' } else { $Item.Address }) $y; $y += $row
     $boxUser = Add-MainTextRow $d 'User (optional)' $(if ($isNew) { '' } else { $Item.User }) $y; $y += $row
-    Add-MainDivider $d $y; $y += $pad
-    $tFull, $tMulti = Add-MainTogglePair $d 'Full screen' (& $pick $Item.Fullscreen $true) 'All monitors' (& $pick $Item.Multimon $true) $y; $y += $tog
-    Add-MainDivider $d $y; $y += $pad
-    Add-MainCaption $d 'Share with the remote computer' $y; $y += 28
-    $tClip, $tMic = Add-MainTogglePair $d 'Clipboard' (& $pick $Item.Clipboard $true) 'Microphone' (& $pick $Item.Microphone ([bool]$g.RdpMicrophone)) $y; $y += $tog
-    $tPrint, $tCards = Add-MainTogglePair $d 'Printers' (& $pick $Item.Printers ([bool]$g.RdpPrinters)) 'Smart cards' (& $pick $Item.Smartcards ([bool]$g.RdpSmartcards)) $y; $y += $tog
-    $tKeys = New-MainToggle 'Security keys' $x $y ([int](($w - 8) / 2)) ([bool](& $pick $Item.Webauthn ([bool]$g.RdpWebauthn))); $d.Controls.Add($tKeys); $y += $tog + 8
-    $boxDrives = Add-MainTextRow $d 'Drives to share (for example C:;D:)' (& $pick $Item.Drives "$($g.RdpDrives)") $y; $y += $row
+    $rdpFields = Add-MainRdpFields $d ([ref]$y) $rdpOptions 'Share with the remote computer'
     Add-MainDivider $d $y; $y += $pad
     $sshBoxes = Add-MainSshFields $d $x $y $w $false '' ([int](& $pick $Item.Port 0)) ([string](& $pick $Item.KeyFile '')) ([bool](& $pick $Item.ForwardAgent ([bool]$g.SshForwardAgent)))
     $y += $sshBoxes.Height + 8
@@ -942,7 +969,7 @@ function Show-UiConnectionDialog($Item) {
         while ($true) {
             if ($d.ShowDialog($script:UiForm) -ne 'OK') { return $false }
             if ($d.Tag -eq 'delete') { Remove-UiCustom $Item; return $true }
-            $name = $boxName.Text.Trim(); $addr = $boxAddr.Text.Trim(); $user = $boxUser.Text.Trim(); $drives = $boxDrives.Text.Trim()
+            $name = $boxName.Text.Trim(); $addr = $boxAddr.Text.Trim(); $user = $boxUser.Text.Trim(); $rdp = Get-MainRdpValues $rdpFields $user; $drives = $rdp.Drives
             $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
             $existing = @(Get-UiCustom)
             $problem = Get-UiConnectionProblem $name $addr $user $drives $existing $(if ($isNew) { '' } else { $Item.Name })
@@ -952,8 +979,8 @@ function Show-UiConnectionDialog($Item) {
             $entry = [pscustomobject]@{
                 Name = $name; Address = $addr; User = $user
                 Port = $(if ($sshPort) { [int]$sshPort } else { 0 }); KeyFile = $sshKey; ForwardAgent = $sshBoxes.Forward.Checked
-                Fullscreen = $tFull.Checked; Multimon = $tMulti.Checked; Clipboard = $tClip.Checked
-                Microphone = $tMic.Checked; Printers = $tPrint.Checked; Smartcards = $tCards.Checked; Webauthn = $tKeys.Checked; Drives = $drives
+                Fullscreen = $rdp.Fullscreen; Multimon = $rdp.Multimon; Clipboard = $rdp.Clipboard
+                Microphone = $rdp.Microphone; Printers = $rdp.Printers; Smartcards = $rdp.Smartcards; Webauthn = $rdp.Webauthn; Drives = $drives
             }
             if (-not $isNew -and $Item.Hidden) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $true }      # and stays hidden if it was
             if ($isNew) { Save-UiCustom (@($existing) + $entry) }
