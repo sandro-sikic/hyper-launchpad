@@ -127,20 +127,21 @@ function Get-UiModel {
         if ($i.Busy) { $i.Status = Get-UiJobStatus $i.Name }
     }
     $states = Get-UiConnectionStates
-    $global = Get-HvmConfig $script:UiConfig        # the sharing options of a connection that has not set them yet follow the Settings page
+    $global = Get-HvmConfig $script:UiConfig        # the SSH agent option of a connection that has not set it yet follows the Settings page
+    $rdp = Get-HvmRdpDefaults                       # and the Remote Desktop options it has not set are the built-in defaults
     $cu = @(@($file.Connections) | ForEach-Object {
         [pscustomobject]@{
             Kind = 'rdp'; Name = "$($_.Name)"; Hidden = ($_.Hidden -eq $true); State = 'RDP/SSH'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
             Online = $(if ($states.ContainsKey("$($_.Name)")) { [bool]$states["$($_.Name)"] } else { $null })
             Port = $(if ($_.Port) { [int]$_.Port } else { 0 }); KeyFile = "$($_.KeyFile)"
-            Fullscreen = if ($null -ne $_.Fullscreen) { [bool]$_.Fullscreen } else { $true }
-            Multimon   = if ($null -ne $_.Multimon)   { [bool]$_.Multimon }   else { $true }
-            Clipboard  = if ($null -ne $_.Clipboard)  { [bool]$_.Clipboard }  else { $true }
-            Microphone = if ($null -ne $_.Microphone) { [bool]$_.Microphone } else { [bool]$global.RdpMicrophone }
-            Printers   = if ($null -ne $_.Printers)   { [bool]$_.Printers }   else { [bool]$global.RdpPrinters }
-            Smartcards = if ($null -ne $_.Smartcards) { [bool]$_.Smartcards } else { [bool]$global.RdpSmartcards }
-            Webauthn   = if ($null -ne $_.Webauthn)   { [bool]$_.Webauthn }   else { [bool]$global.RdpWebauthn }
-            Drives     = if ($null -ne $_.Drives)     { "$($_.Drives)" }      else { "$($global.RdpDrives)" }
+            Fullscreen = if ($null -ne $_.Fullscreen) { [bool]$_.Fullscreen } else { $rdp.Fullscreen }
+            Multimon   = if ($null -ne $_.Multimon)   { [bool]$_.Multimon }   else { $rdp.Multimon }
+            Clipboard  = if ($null -ne $_.Clipboard)  { [bool]$_.Clipboard }  else { $rdp.Clipboard }
+            Microphone = if ($null -ne $_.Microphone) { [bool]$_.Microphone } else { $rdp.Microphone }
+            Printers   = if ($null -ne $_.Printers)   { [bool]$_.Printers }   else { $rdp.Printers }
+            Smartcards = if ($null -ne $_.Smartcards) { [bool]$_.Smartcards } else { $rdp.Smartcards }
+            Webauthn   = if ($null -ne $_.Webauthn)   { [bool]$_.Webauthn }   else { $rdp.Webauthn }
+            Drives     = if ($null -ne $_.Drives)     { "$($_.Drives)" }      else { $rdp.Drives }
             ForwardAgent = if ($null -ne $_.ForwardAgent) { [bool]$_.ForwardAgent } else { [bool]$global.SshForwardAgent }
         }
     })
@@ -183,14 +184,23 @@ function Get-UiRowActions($Item) {
 # Pre-launch script and GPU pass-through switch of a Hyper-V VM (defaults: no script, GPU on)
 function Get-UiVmSetting([string]$Name) { Get-HvmVmSettings $Name $script:UiConfig }
 
-# Saves the settings under the (possibly new) name and drops the entry of the old name
-function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [bool]$Gpu, [string]$SshUser = '', [int]$SshPort = 0, [string]$SshKeyFile = '', [bool]$SshForwardAgent = $false) {
+# The Remote Desktop options a VM entry holds, by their name in the entry
+$script:UiVmRdpNames = @('RdpUser', 'Fullscreen', 'Multimon', 'Clipboard', 'Microphone', 'Printers', 'Smartcards', 'Webauthn', 'Drives')
+
+# Saves the settings under the (possibly new) name and drops the entry of the old name. $Rdp holds the Remote Desktop
+# options (the names of $script:UiVmRdpNames); without it a VM keeps the ones it already has.
+function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [bool]$Gpu, [string]$SshUser = '', [int]$SshPort = 0, [string]$SshKeyFile = '', [bool]$SshForwardAgent = $false, $Rdp = $null) {
+    $rdpNames = $script:UiVmRdpNames          # a copy: the closure below cannot see script-scope variables
     $entry = [pscustomobject]@{ Name = $NewName; PreLaunchScript = $Script; Gpu = $Gpu; SshUser = $SshUser; SshPort = $SshPort; SshKeyFile = $SshKeyFile; SshForwardAgent = $SshForwardAgent }
     Update-HvmConfigFile $script:UiConfig {
         param($data)
         $previous = @($data.Vms | Where-Object { $_.Name -eq $OldName })[0]      # a renamed VM stays hidden if it was hidden
         if ($previous -and $previous.Hidden -eq $true) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $true }
         if ($previous -and $null -ne $previous.Order) { $entry | Add-Member -NotePropertyName Order -NotePropertyValue $previous.Order }      # and keeps its place in the list
+        foreach ($name in $rdpNames) {
+            $value = if ($Rdp) { $Rdp.$name } elseif ($previous) { $previous.$name }
+            if ($null -ne $value) { $entry | Add-Member -NotePropertyName $name -NotePropertyValue $value }
+        }
         $data.Vms = @(@($data.Vms | Where-Object { $_.Name -ne $OldName -and $_.Name -ne $NewName }) + $entry)
     }.GetNewClosure()
 }
@@ -274,14 +284,22 @@ function Get-UiNameProblem([string]$Name) {
     $null
 }
 
+# The problem with the Remote Desktop user and the drives list typed into an edit dialog, or $null: both end up as a line
+# of the .rdp file, so each has to be one line
+function Get-UiRdpInputProblem([string]$User, [string]$Drives) {
+    if ($User -match '[\r\n]') { return 'The user name must be one line.' }
+    if ($Drives -match '[\r\n]') { return 'The drives list must be one line.' }
+    $null
+}
+
 # The problem with what was typed into the dialog of a Hyper-V VM, or $null. $OriginalName is the VM's current name
 # (renaming to a name another VM already has is refused).
-function Get-UiVmProblem([string]$Name, [string]$OriginalName, [string]$ScriptPath) {
+function Get-UiVmProblem([string]$Name, [string]$OriginalName, [string]$ScriptPath, [string]$RdpUser = '', [string]$Drives = '') {
     $problem = Get-UiNameProblem $Name
     if ($problem) { return $problem }
     if ($Name -ne $OriginalName -and (Get-VM -Name $Name -ErrorAction SilentlyContinue)) { return "A VM named '$Name' already exists." }
     if ($ScriptPath -and -not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) { return "The pre-launch script was not found:`n$ScriptPath" }
-    $null
+    Get-UiRdpInputProblem $RdpUser $Drives
 }
 
 # The problem with what was typed into the dialog of a saved connection, or $null. $Existing are the saved
@@ -291,7 +309,5 @@ function Get-UiConnectionProblem([string]$Name, [string]$Address, [string]$User,
     if ($problem) { return $problem }
     if (@($Existing | Where-Object { $_.Name -eq $Name -and $_.Name -ne $OriginalName }).Count) { return "A connection named '$Name' already exists." }
     if ($Address -notmatch $script:HvmHostPattern) { return 'Enter a host name or IP address (letters, digits, dots, dashes, colons).' }
-    if ($User -match '[\r\n]') { return 'The user name must be one line.' }
-    if ($Drives -match '[\r\n]') { return 'The drives list must be one line.' }
-    $null
+    Get-UiRdpInputProblem $User $Drives
 }

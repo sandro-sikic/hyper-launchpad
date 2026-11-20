@@ -59,7 +59,7 @@ Describe 'Get-HvmTunableSettings' {
     It 'lists the settings but not the per-run values' {
         $t = Get-HvmTunableSettings
         $t.GpuFilter | Should -Be 'NVIDIA'
-        $t.Contains('RdpFullscreen') | Should -BeTrue
+        $t.Contains('RdpFontSmoothing') | Should -BeTrue      # the options that stay global
         $t.Contains('ConfigFile') | Should -BeFalse
         $t.Contains('EnableGpu') | Should -BeFalse
         $t.TrayHintShown | Should -BeFalse     # the tray notice has not been shown yet in a fresh config
@@ -197,15 +197,14 @@ Describe 'Get-HvmConfig' {
         (Get-HvmConfig).ConfigFile | Should -Be (Get-HvmConfigPath)
     }
     It 'applies saved settings, converted to the type of the default' {
-        Set-Content $script:f '{"Settings":{"GpuFilter":"AMD","RdpFullscreen":false,"RdpWaitSeconds":"45","RdpClipboard":"false","RdpPrinters":"true","RdpUser":null}}'
+        Set-Content $script:f '{"Settings":{"GpuFilter":"AMD","RdpWaitSeconds":"45","Rdp60Fps":"false","RdpHighAudio":false,"RdpFontSmoothing":"false"}}'
         $c = Get-HvmConfig $script:f
         $c.GpuFilter | Should -Be 'AMD'
-        $c.RdpFullscreen | Should -BeFalse
         $c.RdpWaitSeconds | Should -Be 45
         $c.RdpWaitSeconds | Should -BeOfType [int]
-        $c.RdpClipboard | Should -BeFalse
-        $c.RdpPrinters | Should -BeTrue
-        $c.RdpUser | Should -Be ''
+        $c.Rdp60Fps | Should -BeFalse
+        $c.RdpHighAudio | Should -BeFalse
+        $c.RdpFontSmoothing | Should -BeFalse
     }
     It 'ignores unknown keys, per-run keys and invalid values (with a warning)' {
         Mock Write-HvmLog {}
@@ -1623,5 +1622,225 @@ Describe 'Remove-HvmCertFromStore' {
         Remove-HvmCertFromStore 'Root' 'NOPE'
         $script:removed.Count | Should -Be 0
         $script:closed | Should -Be 1
+    }
+}
+
+# ---------- Remote Desktop options of one VM (user, screen, sharing) ----------
+
+Describe 'Remote Desktop options helpers' {
+    BeforeAll {
+        $script:RdpNames = 'RdpUser', 'Fullscreen', 'Multimon', 'Clipboard', 'Microphone', 'Printers', 'Smartcards', 'Webauthn', 'Drives'
+        $script:RdpFlags = 'Fullscreen', 'Multimon', 'Clipboard', 'Microphone', 'Printers', 'Smartcards', 'Webauthn'
+        # A reproducible random set of options: the seed is in the name of a failing case, so it can be run again.
+        function New-RandomRdp([int]$Seed) {
+            $r = [System.Random]::new($Seed)
+            $text = { $chars = 'ab C:;D:\*.-_'.ToCharArray(); $n = $r.Next(0, 12); $s = ''; for ($i = 0; $i -lt $n; $i++) { $s += $chars[$r.Next($chars.Count)] }; $s }
+            [pscustomobject]@{
+                RdpUser = (& $text); Fullscreen = ($r.Next(2) -eq 1); Multimon = ($r.Next(2) -eq 1); Clipboard = ($r.Next(2) -eq 1)
+                Microphone = ($r.Next(2) -eq 1); Printers = ($r.Next(2) -eq 1); Smartcards = ($r.Next(2) -eq 1); Webauthn = ($r.Next(2) -eq 1); Drives = (& $text)
+            }
+        }
+    }
+
+    Describe 'Get-HvmRdpDefaults' {
+        It 'has the nine options' {
+            @((Get-HvmRdpDefaults).PSObject.Properties.Name) | Should -Be @('User', 'Fullscreen', 'Multimon', 'Clipboard', 'Microphone', 'Printers', 'Smartcards', 'Webauthn', 'Drives')
+        }
+        It 'asks for the user and shares no drives by default' {
+            (Get-HvmRdpDefaults).User | Should -Be ''
+            (Get-HvmRdpDefaults).Drives | Should -Be ''
+        }
+        It 'starts full screen on all monitors' {
+            (Get-HvmRdpDefaults).Fullscreen | Should -BeTrue
+            (Get-HvmRdpDefaults).Multimon | Should -BeTrue
+        }
+        It 'shares the clipboard and the microphone, but not printers, smart cards or security keys' {
+            $d = Get-HvmRdpDefaults
+            $d.Clipboard | Should -BeTrue; $d.Microphone | Should -BeTrue
+            $d.Printers | Should -BeFalse; $d.Smartcards | Should -BeFalse; $d.Webauthn | Should -BeFalse
+        }
+        It 'keeps the types: seven switches and two texts' {
+            $d = Get-HvmRdpDefaults
+            foreach ($flag in $script:RdpFlags) { $d.$flag | Should -BeOfType [bool] }
+            $d.User | Should -BeOfType [string]; $d.Drives | Should -BeOfType [string]
+        }
+        It 'gives a new object each time, so changing one leaves the next alone' {
+            $a = Get-HvmRdpDefaults; $a.Clipboard = $false; $a.Drives = 'X:'
+            $b = Get-HvmRdpDefaults
+            $b.Clipboard | Should -BeTrue; $b.Drives | Should -Be ''
+        }
+    }
+
+    Describe 'the Remote Desktop options in the default config' {
+        It 'are in the default config with the built-in values' {
+            $c = Get-HvmDefaultConfig; $d = Get-HvmRdpDefaults
+            $c.RdpUser | Should -Be $d.User; $c.RdpFullscreen | Should -Be $d.Fullscreen; $c.RdpMultimon | Should -Be $d.Multimon
+            $c.RdpClipboard | Should -Be $d.Clipboard; $c.RdpMicrophone | Should -Be $d.Microphone; $c.RdpPrinters | Should -Be $d.Printers
+            $c.RdpSmartcards | Should -Be $d.Smartcards; $c.RdpWebauthn | Should -Be $d.Webauthn; $c.RdpDrives | Should -Be $d.Drives
+        }
+        It 'are not settings: none is in the Settings section a new file lists' -ForEach @(
+            @{ Key = 'RdpUser' }, @{ Key = 'RdpFullscreen' }, @{ Key = 'RdpMultimon' }, @{ Key = 'RdpClipboard' }, @{ Key = 'RdpMicrophone' },
+            @{ Key = 'RdpPrinters' }, @{ Key = 'RdpSmartcards' }, @{ Key = 'RdpWebauthn' }, @{ Key = 'RdpDrives' }) {
+            (Get-HvmTunableSettings).Contains($Key) | Should -BeFalse
+        }
+        It 'leave the other Remote Desktop settings where they were' -ForEach @(
+            @{ Key = 'RdpFontSmoothing' }, @{ Key = 'Rdp60Fps' }, @{ Key = 'RdpHighAudio' }, @{ Key = 'RdpSign' }, @{ Key = 'RdpWaitSeconds' }) {
+            (Get-HvmTunableSettings).Contains($Key) | Should -BeTrue
+        }
+        It 'are not read from the Settings section of an older file' -ForEach @(
+            @{ Key = 'RdpUser'; Saved = '"bob"'; Default = '' }, @{ Key = 'RdpFullscreen'; Saved = 'false'; Default = $true },
+            @{ Key = 'RdpMultimon'; Saved = 'false'; Default = $true }, @{ Key = 'RdpClipboard'; Saved = 'false'; Default = $true },
+            @{ Key = 'RdpMicrophone'; Saved = 'false'; Default = $true }, @{ Key = 'RdpPrinters'; Saved = 'true'; Default = $false },
+            @{ Key = 'RdpSmartcards'; Saved = 'true'; Default = $false }, @{ Key = 'RdpWebauthn'; Saved = 'true'; Default = $false },
+            @{ Key = 'RdpDrives'; Saved = '"C:"'; Default = '' }) {
+            $f = Join-Path $TestDrive 'old-settings.json'
+            Set-Content $f "{`"Settings`":{`"$Key`":$Saved}}"
+            (Get-HvmConfig $f)[$Key] | Should -Be $Default
+        }
+        It 'are never read from the Settings section, for any saved value (property, 40 seeds)' -ForEach (1..40 | ForEach-Object { @{ Seed = $_ } }) {
+            $o = New-RandomRdp $Seed
+            $settings = [ordered]@{ RdpUser = $o.RdpUser; RdpFullscreen = $o.Fullscreen; RdpMultimon = $o.Multimon; RdpClipboard = $o.Clipboard
+                                    RdpMicrophone = $o.Microphone; RdpPrinters = $o.Printers; RdpSmartcards = $o.Smartcards; RdpWebauthn = $o.Webauthn; RdpDrives = $o.Drives }
+            $f = Join-Path $TestDrive "prop-$Seed.json"
+            (@{ Settings = $settings } | ConvertTo-Json) | Set-Content $f
+            $c = Get-HvmConfig $f; $d = Get-HvmDefaultConfig
+            foreach ($k in $settings.Keys) { $c[$k] | Should -Be $d[$k] -Because "seed $Seed, $k" }
+        }
+    }
+
+    Describe 'Get-HvmVmSettings Remote Desktop options' {
+        BeforeEach { $script:f = Join-Path $TestDrive 'vm-rdp.json'; Remove-Item $script:f -ErrorAction SilentlyContinue }
+        It 'gives the built-in defaults without a file' {
+            $s = Get-HvmVmSettings 'a' $script:f; $d = Get-HvmRdpDefaults
+            $s.RdpUser | Should -Be $d.User; $s.Drives | Should -Be $d.Drives
+            foreach ($flag in $script:RdpFlags) { $s.$flag | Should -Be $d.$flag }
+        }
+        It 'gives the built-in defaults for a VM without an entry' {
+            Set-Content $script:f '{"Vms":[{"Name":"a","Clipboard":false,"RdpUser":"x"}]}'
+            $s = Get-HvmVmSettings 'other' $script:f
+            $s.Clipboard | Should -BeTrue; $s.RdpUser | Should -Be ''
+        }
+        It 'reads the options of the entry' {
+            Set-Content $script:f '{"Vms":[{"Name":"a","RdpUser":"bob","Fullscreen":false,"Multimon":false,"Clipboard":false,"Microphone":false,"Printers":true,"Smartcards":true,"Webauthn":true,"Drives":"C:;D:"}]}'
+            $s = Get-HvmVmSettings 'a' $script:f
+            $s.RdpUser | Should -Be 'bob'; $s.Drives | Should -Be 'C:;D:'
+            $s.Fullscreen | Should -BeFalse; $s.Multimon | Should -BeFalse; $s.Clipboard | Should -BeFalse; $s.Microphone | Should -BeFalse
+            $s.Printers | Should -BeTrue; $s.Smartcards | Should -BeTrue; $s.Webauthn | Should -BeTrue
+        }
+        It 'keeps the default of an option the entry leaves out, and a saved false is not mistaken for a missing one' {
+            Set-Content $script:f '{"Vms":[{"Name":"a","Clipboard":false,"Printers":true}]}'
+            $s = Get-HvmVmSettings 'a' $script:f
+            $s.Clipboard | Should -BeFalse; $s.Printers | Should -BeTrue
+            $s.Microphone | Should -BeTrue; $s.Fullscreen | Should -BeTrue; $s.Webauthn | Should -BeFalse
+        }
+        It 'reads an empty user and empty drives as saved, not as missing' {
+            Set-Content $script:f '{"Vms":[{"Name":"a","RdpUser":"","Drives":""}]}'
+            $s = Get-HvmVmSettings 'a' $script:f
+            $s.RdpUser | Should -Be ''; $s.Drives | Should -Be ''
+        }
+        It 'does not mix up two VMs' {
+            Set-Content $script:f '{"Vms":[{"Name":"a","Drives":"A:"},{"Name":"b","Drives":"B:","Smartcards":true}]}'
+            (Get-HvmVmSettings 'a' $script:f).Drives | Should -Be 'A:'
+            (Get-HvmVmSettings 'b' $script:f).Drives | Should -Be 'B:'
+            (Get-HvmVmSettings 'a' $script:f).Smartcards | Should -BeFalse
+        }
+        It 'reads back whatever was saved (property, 40 seeds)' -ForEach (1..40 | ForEach-Object { @{ Seed = $_ } }) {
+            $o = New-RandomRdp $Seed
+            $entry = [ordered]@{ Name = 'vm' }; foreach ($n in $script:RdpNames) { $entry[$n] = $o.$n }
+            (@{ Vms = @($entry) } | ConvertTo-Json -Depth 4) | Set-Content $script:f
+            $s = Get-HvmVmSettings 'vm' $script:f
+            foreach ($n in $script:RdpNames) { $s.$n | Should -Be $o.$n -Because "seed $Seed, $n" }
+        }
+    }
+
+    Describe 'Set-HvmRdpOptions' {
+        It 'puts the user and the eight options into the config' {
+            $c = Get-HvmDefaultConfig
+            Set-HvmRdpOptions $c 'bob' ([pscustomobject]@{ Fullscreen = $false; Multimon = $false; Clipboard = $false; Microphone = $false; Printers = $true; Smartcards = $true; Webauthn = $true; Drives = 'C:' })
+            $c.RdpUser | Should -Be 'bob'; $c.RdpDrives | Should -Be 'C:'
+            $c.RdpFullscreen | Should -BeFalse; $c.RdpMultimon | Should -BeFalse; $c.RdpClipboard | Should -BeFalse; $c.RdpMicrophone | Should -BeFalse
+            $c.RdpPrinters | Should -BeTrue; $c.RdpSmartcards | Should -BeTrue; $c.RdpWebauthn | Should -BeTrue
+        }
+        It 'clears the user when none is given' {
+            $c = Get-HvmDefaultConfig; $c.RdpUser = 'old'
+            Set-HvmRdpOptions $c '' (Get-HvmRdpDefaults)
+            $c.RdpUser | Should -Be ''
+        }
+        It 'leaves every other setting alone' {
+            $c = Get-HvmDefaultConfig; $before = Copy-HvmConfig $c
+            Set-HvmRdpOptions $c 'bob' ([pscustomobject]@{ Fullscreen = $false; Multimon = $false; Clipboard = $false; Microphone = $false; Printers = $true; Smartcards = $true; Webauthn = $true; Drives = 'C:' })
+            foreach ($k in $before.Keys | Where-Object { $_ -notin $script:HvmNotStored }) { $c[$k] | Should -Be $before[$k] -Because $k }
+        }
+        It 'turns a value that is not a bool into one' {
+            $c = Get-HvmDefaultConfig
+            Set-HvmRdpOptions $c 'u' ([pscustomobject]@{ Fullscreen = 0; Multimon = 1; Clipboard = ''; Microphone = 'x'; Printers = $null; Smartcards = 2; Webauthn = 0; Drives = 5 })
+            $c.RdpFullscreen | Should -BeFalse; $c.RdpMultimon | Should -BeTrue; $c.RdpClipboard | Should -BeFalse
+            $c.RdpMicrophone | Should -BeTrue; $c.RdpPrinters | Should -BeFalse; $c.RdpSmartcards | Should -BeTrue
+            $c.RdpDrives | Should -Be '5'
+        }
+        It 'turns everything off for options that are missing' {
+            $c = Get-HvmDefaultConfig
+            Set-HvmRdpOptions $c 'u' ([pscustomobject]@{})
+            foreach ($k in 'RdpFullscreen', 'RdpMultimon', 'RdpClipboard', 'RdpMicrophone', 'RdpPrinters', 'RdpSmartcards', 'RdpWebauthn') { $c[$k] | Should -BeFalse -Because $k }
+            $c.RdpDrives | Should -Be ''
+        }
+        It 'gives the lines of the .rdp file what was set, for any options (property, 40 seeds)' -ForEach (1..40 | ForEach-Object { @{ Seed = $_ } }) {
+            $o = New-RandomRdp $Seed
+            $c = Get-HvmDefaultConfig
+            Set-HvmRdpOptions $c $o.RdpUser $o
+            $l = Get-HvmRdpLines '1.2.3.4' $c
+            $b = { param($v) if ($v) { 1 } else { 0 } }
+            $l | Should -Contain "screen mode id:i:$(if ($o.Fullscreen) { 2 } else { 1 })"
+            $l | Should -Contain "use multimon:i:$(& $b $o.Multimon)"
+            $l | Should -Contain "redirectclipboard:i:$(& $b $o.Clipboard)"
+            $l | Should -Contain "audiocapturemode:i:$(& $b $o.Microphone)"
+            $l | Should -Contain "redirectprinters:i:$(& $b $o.Printers)"
+            $l | Should -Contain "redirectsmartcards:i:$(& $b $o.Smartcards)"
+            $l | Should -Contain "redirectwebauthn:i:$(& $b $o.Webauthn)"
+            $l | Should -Contain "drivestoredirect:s:$($o.Drives)"
+            if ($o.RdpUser) { $l | Should -Contain "username:s:$($o.RdpUser)" } else { @($l | Where-Object { $_ -like 'username:*' }).Count | Should -Be 0 }
+        }
+    }
+
+    Describe 'Connect-HvmVm uses the options of the VM' {
+        BeforeEach {
+            $env:TEMP = $TestDrive
+            Mock Start-Process {}
+            Mock Wait-HvmRdp { '10.0.0.5' }
+            Mock Add-HvmRdpSignature { $true }
+            $script:f = Join-Path $TestDrive 'connect-config.json'; Remove-Item $script:f -ErrorAction SilentlyContinue
+            function Read-RdpFile { Get-Content (Join-Path $TestDrive 'GPU-VM-vm.rdp') }
+        }
+        It 'writes the user, screen and sharing of the VM into its .rdp file' {
+            Set-Content $script:f '{"Vms":[{"Name":"vm","RdpUser":"bob","Fullscreen":false,"Multimon":false,"Clipboard":false,"Microphone":false,"Printers":true,"Smartcards":true,"Webauthn":true,"Drives":"C:"}]}'
+            Connect-HvmVm 'vm' (New-Cfg @{ ConfigFile = $script:f })
+            $l = Read-RdpFile
+            $l | Should -Contain 'username:s:bob'; $l | Should -Contain 'screen mode id:i:1'; $l | Should -Contain 'use multimon:i:0'
+            $l | Should -Contain 'redirectclipboard:i:0'; $l | Should -Contain 'audiocapturemode:i:0'; $l | Should -Contain 'redirectprinters:i:1'
+            $l | Should -Contain 'redirectsmartcards:i:1'; $l | Should -Contain 'redirectwebauthn:i:1'; $l | Should -Contain 'drivestoredirect:s:C:'
+        }
+        It 'uses the built-in defaults for a VM that has no entry' {
+            Connect-HvmVm 'vm' (New-Cfg @{ ConfigFile = $script:f })
+            $l = Read-RdpFile
+            $l | Should -Contain 'screen mode id:i:2'; $l | Should -Contain 'redirectclipboard:i:1'; $l | Should -Contain 'redirectprinters:i:0'
+            @($l | Where-Object { $_ -like 'username:*' }).Count | Should -Be 0
+        }
+        It 'does not take the options from the config the caller passes in' {
+            Connect-HvmVm 'vm' (New-Cfg @{ ConfigFile = $script:f; RdpFullscreen = $false; RdpClipboard = $false; RdpUser = 'global' })
+            $l = Read-RdpFile
+            $l | Should -Contain 'screen mode id:i:2'; $l | Should -Contain 'redirectclipboard:i:1'
+            @($l | Where-Object { $_ -like 'username:*' }).Count | Should -Be 0
+        }
+        It 'leaves the config of the caller untouched' {
+            Set-Content $script:f '{"Vms":[{"Name":"vm","RdpUser":"bob","Printers":true}]}'
+            $cfg = New-Cfg @{ ConfigFile = $script:f }
+            Connect-HvmVm 'vm' $cfg
+            $cfg.RdpUser | Should -Be ''; $cfg.RdpPrinters | Should -BeFalse
+        }
+        It 'keeps the VMs apart' {
+            Set-Content $script:f '{"Vms":[{"Name":"vm","Drives":"A:"},{"Name":"other","Drives":"B:"}]}'
+            Connect-HvmVm 'vm' (New-Cfg @{ ConfigFile = $script:f })
+            Read-RdpFile | Should -Contain 'drivestoredirect:s:A:'
+        }
     }
 }

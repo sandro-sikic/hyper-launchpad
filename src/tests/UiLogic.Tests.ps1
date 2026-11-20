@@ -137,14 +137,14 @@ Describe 'Get-UiModel' {
         $script:UiConnPoll = @{ Ready = $true; Stamp = Get-Date; Online = @{ c1 = $false } }
         ((Get-UiModel).Custom | Where-Object Name -eq 'c1').Online | Should -BeFalse
     }
-    It 'lets a connection that has not set an option follow the Settings page' {
+    It 'gives a connection that has not set a Remote Desktop option the built-in default, and the SSH agent option follows the Settings page' {
         $c2 = (Get-UiModel).Custom | Where-Object Name -eq 'c2'
         $c2.Port | Should -Be 0; $c2.KeyFile | Should -Be ''
         $c2.Fullscreen | Should -BeTrue; $c2.Multimon | Should -BeTrue; $c2.Clipboard | Should -BeTrue
-        $c2.Microphone | Should -BeFalse           # from the Settings page
-        $c2.Printers | Should -BeTrue              # from the Settings page
+        $c2.Microphone | Should -BeTrue            # the built-in default: the Settings page no longer has it
+        $c2.Printers | Should -BeFalse             # the built-in default, whatever an old Settings section says
         $c2.Smartcards | Should -BeFalse; $c2.Webauthn | Should -BeFalse
-        $c2.Drives | Should -Be 'C:'               # from the Settings page
+        $c2.Drives | Should -Be ''
         $c2.ForwardAgent | Should -BeTrue          # from the Settings page
     }
 }
@@ -564,5 +564,126 @@ Describe 'Get-UiDropIndex' {
     It 'stays within the list when dragged past either end' {
         Get-UiDropIndex 0 100 52 4 | Should -Be 0
         Get-UiDropIndex 9999 100 52 4 | Should -Be 3
+    }
+}
+
+Describe 'Remote Desktop options of a VM in the UI logic' {
+    BeforeAll {
+        $script:RdpNames = 'RdpUser', 'Fullscreen', 'Multimon', 'Clipboard', 'Microphone', 'Printers', 'Smartcards', 'Webauthn', 'Drives'
+        function New-RandomRdp([int]$Seed) {
+            $r = [System.Random]::new($Seed)
+            $text = { $chars = 'ab C:;D:\*.-_'.ToCharArray(); $n = $r.Next(0, 12); $s = ''; for ($i = 0; $i -lt $n; $i++) { $s += $chars[$r.Next($chars.Count)] }; $s }
+            [pscustomobject]@{
+                RdpUser = (& $text); Fullscreen = ($r.Next(2) -eq 1); Multimon = ($r.Next(2) -eq 1); Clipboard = ($r.Next(2) -eq 1)
+                Microphone = ($r.Next(2) -eq 1); Printers = ($r.Next(2) -eq 1); Smartcards = ($r.Next(2) -eq 1); Webauthn = ($r.Next(2) -eq 1); Drives = (& $text)
+            }
+        }
+    }
+    BeforeEach {
+        $script:UiConfig = Join-Path $TestDrive 'rdp-config.json'; Remove-Item $script:UiConfig -ErrorAction SilentlyContinue
+        $script:UiJobs = @{}; $script:UiVmPoll = $null; $script:UiConnPoll = $null
+    }
+
+    Describe 'Set-UiVmSetting with Remote Desktop options' {
+        It 'saves the nine options in the entry of the VM' {
+            $rdp = [pscustomobject]@{ RdpUser = 'bob'; Fullscreen = $false; Multimon = $false; Clipboard = $false; Microphone = $false; Printers = $true; Smartcards = $true; Webauthn = $true; Drives = 'C:' }
+            Set-UiVmSetting 'vm' 'vm' '' $true '' 0 '' $false $rdp
+            $e = (Read-HvmConfigFile $script:UiConfig).Vms | Where-Object Name -eq 'vm'
+            foreach ($n in $script:RdpNames) { $e.$n | Should -Be $rdp.$n -Because $n }
+        }
+        It 'keeps the options a VM already has when none are given' {
+            Set-UiVmSetting 'vm' 'vm' '' $true '' 0 '' $false ([pscustomobject]@{ RdpUser = 'bob'; Clipboard = $false; Drives = 'C:' })
+            Set-UiVmSetting 'vm' 'vm' 'C:\x.ps1' $false
+            $s = Get-HvmVmSettings 'vm' $script:UiConfig
+            $s.RdpUser | Should -Be 'bob'; $s.Clipboard | Should -BeFalse; $s.Drives | Should -Be 'C:'
+            $s.PreLaunchScript | Should -Be 'C:\x.ps1'
+        }
+        It 'keeps the options through a rename' {
+            Set-UiVmSetting 'old' 'old' '' $true '' 0 '' $false ([pscustomobject]@{ Printers = $true; Drives = 'D:' })
+            Set-UiVmSetting 'old' 'new' '' $true
+            $s = Get-HvmVmSettings 'new' $script:UiConfig
+            $s.Printers | Should -BeTrue; $s.Drives | Should -Be 'D:'
+            @((Read-HvmConfigFile $script:UiConfig).Vms).Name | Should -Be @('new')
+        }
+        It 'replaces the options with new ones' {
+            Set-UiVmSetting 'vm' 'vm' '' $true '' 0 '' $false ([pscustomobject]@{ Fullscreen = $false; Drives = 'C:' })
+            Set-UiVmSetting 'vm' 'vm' '' $true '' 0 '' $false ([pscustomobject]@{ Fullscreen = $true; Drives = '' })
+            $s = Get-HvmVmSettings 'vm' $script:UiConfig
+            $s.Fullscreen | Should -BeTrue; $s.Drives | Should -Be ''
+        }
+        It 'saves a false and an empty text, so they stay different from a missing option' {
+            Set-UiVmSetting 'vm' 'vm' '' $true '' 0 '' $false ([pscustomobject]@{ Clipboard = $false; RdpUser = '' })
+            $e = (Read-HvmConfigFile $script:UiConfig).Vms | Where-Object Name -eq 'vm'
+            $e.Clipboard | Should -BeFalse
+            $e.PSObject.Properties.Name | Should -Contain 'RdpUser'
+            $e.PSObject.Properties.Name | Should -Not -Contain 'Microphone'          # not given: not saved
+        }
+        It 'saves nothing extra for a VM that has no options and is given none' {
+            Set-UiVmSetting 'vm' 'vm' '' $true
+            $e = (Read-HvmConfigFile $script:UiConfig).Vms | Where-Object Name -eq 'vm'
+            foreach ($n in $script:RdpNames) { $e.PSObject.Properties.Name | Should -Not -Contain $n }
+        }
+        It 'keeps hidden and order next to the options' {
+            Set-UiVmHidden 'vm' $true; Set-UiVmOrder @('x', 'vm')
+            Set-UiVmSetting 'vm' 'vm' '' $true '' 0 '' $false ([pscustomobject]@{ Printers = $true })
+            $e = (Read-HvmConfigFile $script:UiConfig).Vms | Where-Object Name -eq 'vm'
+            $e.Hidden | Should -BeTrue; $e.Order | Should -Be 1; $e.Printers | Should -BeTrue
+        }
+        It 'reads back what was saved, and keeps it when saved again without options (property, 40 seeds)' -ForEach (1..40 | ForEach-Object { @{ Seed = $_ } }) {
+            $o = New-RandomRdp $Seed
+            Set-UiVmSetting 'vm' 'vm' '' $true '' 0 '' $false $o
+            $s = Get-HvmVmSettings 'vm' $script:UiConfig
+            foreach ($n in $script:RdpNames) { $s.$n | Should -Be $o.$n -Because "seed $Seed, $n" }
+            Set-UiVmSetting 'vm' 'vm' '' $true
+            $s = Get-HvmVmSettings 'vm' $script:UiConfig
+            foreach ($n in $script:RdpNames) { $s.$n | Should -Be $o.$n -Because "seed $Seed after a save without options, $n" }
+        }
+    }
+
+    Describe 'Get-UiRdpInputProblem' {
+        It 'accepts a normal user and drives list' {
+            Get-UiRdpInputProblem 'bob' 'C:;D:' | Should -BeNullOrEmpty
+            Get-UiRdpInputProblem 'DOMAIN\bob' '*' | Should -BeNullOrEmpty
+        }
+        It 'accepts both empty' { Get-UiRdpInputProblem '' '' | Should -BeNullOrEmpty }
+        It 'accepts spaces and tabs' { Get-UiRdpInputProblem 'bob smith' "C:;`tD:" | Should -BeNullOrEmpty }
+        It 'refuses a user with a line break' -ForEach @(@{ Text = "a`nb" }, @{ Text = "a`rb" }, @{ Text = "a`r`nb" }, @{ Text = "`nbob" }, @{ Text = "bob`n" }) {
+            Get-UiRdpInputProblem $Text '' | Should -Be 'The user name must be one line.'
+        }
+        It 'refuses drives with a line break' -ForEach @(@{ Text = "C:`nD:" }, @{ Text = "C:`rD:" }, @{ Text = "C:`r`nD:" }) {
+            Get-UiRdpInputProblem 'bob' $Text | Should -Be 'The drives list must be one line.'
+        }
+        It 'names the user first when both are wrong' {
+            Get-UiRdpInputProblem "a`nb" "C:`nD:" | Should -Be 'The user name must be one line.'
+        }
+        It 'is a problem exactly when a text has a line break (property, 40 seeds)' -ForEach (1..40 | ForEach-Object { @{ Seed = $_ } }) {
+            $r = [System.Random]::new($Seed)
+            $pieces = 'a', 'b', ' ', 'C:', ';', "`n", "`r"
+            $make = { $s = ''; for ($i = 0; $i -lt $r.Next(0, 8); $i++) { $s += $pieces[$r.Next($pieces.Count)] }; $s }
+            $user = & $make; $drives = & $make
+            $broken = ($user -match '[\r\n]') -or ($drives -match '[\r\n]')
+            [bool](Get-UiRdpInputProblem $user $drives) | Should -Be $broken -Because "seed $Seed"
+        }
+    }
+
+    Describe 'Get-UiVmProblem with Remote Desktop options' {
+        BeforeEach { Mock Get-VM { $null } }
+        It 'is fine without the options, as before' { Get-UiVmProblem 'vm' 'vm' '' | Should -BeNullOrEmpty }
+        It 'is fine with a normal user and drives' { Get-UiVmProblem 'vm' 'vm' '' 'bob' 'C:' | Should -BeNullOrEmpty }
+        It 'refuses a user with a line break' { Get-UiVmProblem 'vm' 'vm' '' "a`nb" '' | Should -Be 'The user name must be one line.' }
+        It 'refuses drives with a line break' { Get-UiVmProblem 'vm' 'vm' '' 'bob' "C:`nD:" | Should -Be 'The drives list must be one line.' }
+        It 'reports an empty name before the options' { Get-UiVmProblem '' 'vm' '' "a`nb" '' | Should -Be 'Enter a name.' }
+        It 'reports a missing pre-launch script before the options' {
+            Get-UiVmProblem 'vm' 'vm' (Join-Path $TestDrive 'missing.ps1') "a`nb" '' | Should -BeLike 'The pre-launch script was not found*'
+        }
+    }
+
+    Describe 'the connection list after the options moved' {
+        It 'shows the built-in defaults for a connection that has none, whatever an old Settings section says' {
+            Set-Content $script:UiConfig '{"Settings":{"RdpMicrophone":false,"RdpPrinters":true,"RdpDrives":"X:","RdpClipboard":false},"Connections":[{"Name":"c","Address":"h"}]}'
+            Mock Get-HvmVmList { @() }
+            $c = (Get-UiModel).Custom | Where-Object Name -eq 'c'
+            $c.Microphone | Should -BeTrue; $c.Printers | Should -BeFalse; $c.Drives | Should -Be ''; $c.Clipboard | Should -BeTrue
+        }
     }
 }

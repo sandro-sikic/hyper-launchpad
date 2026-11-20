@@ -13,6 +13,21 @@
 
 $script:HvmConfigVersion = 1
 
+# The keys of the default config that are not in the Settings section of config.json: the connection and the run set them.
+# The Remote Desktop ones (user, screen, sharing) belong to one VM or one saved connection, see Get-HvmRdpDefaults.
+$script:HvmNotStored = @('ConfigFile', 'EnableGpu', 'RdpUser', 'RdpFullscreen', 'RdpMultimon', 'RdpClipboard', 'RdpMicrophone',
+                         'RdpPrinters', 'RdpSmartcards', 'RdpWebauthn', 'RdpDrives')
+
+# The Remote Desktop options of one Hyper-V VM or one saved connection (set in its Edit window), and the values used
+# until it has its own: the user to sign in as (empty = Remote Desktop asks), full screen, all monitors, and what is
+# shared with the remote computer: clipboard, microphone, printers, smart cards, security keys (WebAuthn) and drives.
+function Get-HvmRdpDefaults {
+    [pscustomobject]@{
+        User = ''; Fullscreen = $true; Multimon = $true
+        Clipboard = $true; Microphone = $true; Printers = $false; Smartcards = $false; Webauthn = $false; Drives = ''
+    }
+}
+
 # What a host name or IP address may look like (letters, digits, dots, dashes, colons and brackets for IPv6)
 $script:HvmHostPattern = '^[A-Za-z0-9._:\[\]-]+$'
 
@@ -28,6 +43,7 @@ function Get-HvmConfigPath([string]$Root = $PSScriptRoot) {
 }
 
 function Get-HvmDefaultConfig {
+    $rdp = Get-HvmRdpDefaults
     [ordered]@{
         GpuFilter             = 'NVIDIA'   # only host GPUs whose name contains this (empty = all)
         SetupGpuAdapter       = $true      # add + configure a GPU partition adapter if the VM has none
@@ -38,17 +54,8 @@ function Get-HvmDefaultConfig {
         SshKeyFile            = ''         # private key passed to ssh -i (empty = ssh's default keys / agent)
         SshForwardAgent       = $false     # ssh -A: lets the remote host use your ssh-agent (and so your keys) for onward logins
         SshTerminal           = 'auto'     # terminal the SSH button opens: auto (Windows Terminal if installed, else Command Prompt) or an id of Get-HvmTerminalCatalog
-        RdpUser               = ''
-        RdpFullscreen         = $true
-        RdpMultimon           = $true
         RdpWaitSeconds        = 180
         RdpFontSmoothing      = $true
-        RdpClipboard          = $true
-        RdpPrinters           = $false
-        RdpMicrophone         = $true
-        RdpSmartcards         = $false
-        RdpWebauthn           = $false
-        RdpDrives             = ''
         RdpSign               = $true
         AllowBlankPasswordRdp = $true
         Rdp60Fps              = $true
@@ -60,6 +67,15 @@ function Get-HvmDefaultConfig {
         # not stored in the Settings section:
         ConfigFile            = (Get-HvmConfigPath)
         EnableGpu             = $true      # GPU pass-through for this start; Start-HvmVm overrides it per VM from the Vms section
+        RdpUser               = $rdp.User          # the Remote Desktop options of one VM or connection (Edit window), set before each connect:
+        RdpFullscreen         = $rdp.Fullscreen    # Get-HvmRdpLines reads them from here
+        RdpMultimon           = $rdp.Multimon
+        RdpClipboard          = $rdp.Clipboard
+        RdpMicrophone         = $rdp.Microphone
+        RdpPrinters           = $rdp.Printers
+        RdpSmartcards         = $rdp.Smartcards
+        RdpWebauthn           = $rdp.Webauthn
+        RdpDrives             = $rdp.Drives
     }
 }
 
@@ -67,7 +83,7 @@ function Get-HvmDefaultConfig {
 function Get-HvmTunableSettings {
     $t = [ordered]@{}
     $d = Get-HvmDefaultConfig
-    foreach ($k in $d.Keys) { if ($k -notin 'ConfigFile', 'EnableGpu') { $t[$k] = $d[$k] } }
+    foreach ($k in $d.Keys) { if ($k -notin $script:HvmNotStored) { $t[$k] = $d[$k] } }
     $t
 }
 
@@ -125,7 +141,7 @@ function Get-HvmConfig([string]$ConfigFile) {
     if ($ConfigFile) { $cfg.ConfigFile = $ConfigFile }
     $saved = (Read-HvmConfigFile $cfg.ConfigFile).Settings
     foreach ($key in @($cfg.Keys)) {
-        if ($key -in 'ConfigFile', 'EnableGpu' -or -not $saved.Contains($key)) { continue }
+        if ($key -in $script:HvmNotStored -or -not $saved.Contains($key)) { continue }      # a Remote Desktop option an older file has in Settings is not used any more
         $default = $cfg[$key]; $value = $saved[$key]
         try {
             $cfg[$key] = if ($default -is [bool]) { if ($value -is [string]) { [bool]::Parse($value) } else { [bool]$value } }
@@ -136,13 +152,25 @@ function Get-HvmConfig([string]$ConfigFile) {
     $cfg
 }
 
-# Per-VM settings saved by the manager window (Edit): a pre-launch script, the GPU pass-through switch and the SSH
-# login. A VM without an entry (or an unreadable file) gets the defaults: no script, GPU pass-through on, and no SSH
-# override (empty user / key, port 0, SshForwardAgent $null = use the global SshUser / SshPort / SshKeyFile / SshForwardAgent).
+# Per-VM settings saved by the manager window (Edit): a pre-launch script, the GPU pass-through switch, the SSH
+# login and the Remote Desktop options (RdpUser, Fullscreen, Multimon, Clipboard, Microphone, Printers, Smartcards, Webauthn,
+# Drives). A VM without an entry (or an unreadable file) gets the defaults: no script, GPU pass-through on, the
+# Get-HvmRdpDefaults options, and no SSH override (empty user / key, port 0, SshForwardAgent $null = use the global
+# SshUser / SshPort / SshKeyFile / SshForwardAgent).
 function Get-HvmVmSettings([string]$VMName, [string]$ConfigFile) {
-    $settings = [pscustomobject]@{ PreLaunchScript = ''; Gpu = $true; SshUser = ''; SshPort = 0; SshKeyFile = ''; SshForwardAgent = $null }
+    $rdp = Get-HvmRdpDefaults
+    $settings = [pscustomobject]@{
+        PreLaunchScript = ''; Gpu = $true; SshUser = ''; SshPort = 0; SshKeyFile = ''; SshForwardAgent = $null
+        RdpUser = $rdp.User; Fullscreen = $rdp.Fullscreen; Multimon = $rdp.Multimon; Clipboard = $rdp.Clipboard; Microphone = $rdp.Microphone
+        Printers = $rdp.Printers; Smartcards = $rdp.Smartcards; Webauthn = $rdp.Webauthn; Drives = $rdp.Drives
+    }
     $hit = @((Read-HvmConfigFile $ConfigFile).Vms | Where-Object { $_.Name -eq $VMName })[0]
     if ($hit) {
+        if ($null -ne $hit.RdpUser) { $settings.RdpUser = "$($hit.RdpUser)" }
+        if ($null -ne $hit.Drives) { $settings.Drives = "$($hit.Drives)" }
+        foreach ($flag in 'Fullscreen', 'Multimon', 'Clipboard', 'Microphone', 'Printers', 'Smartcards', 'Webauthn') {
+            if ($null -ne $hit.$flag) { $settings.$flag = [bool]$hit.$flag }
+        }
         if ($hit.PreLaunchScript) { $settings.PreLaunchScript = "$($hit.PreLaunchScript)" }
         if ($null -ne $hit.Gpu) { $settings.Gpu = [bool]$hit.Gpu }
         if ($hit.SshUser) { $settings.SshUser = "$($hit.SshUser)" }
@@ -735,6 +763,15 @@ function Connect-HvmSsh([string]$Address, [string]$User, [int]$Port, [string]$Ke
     Start-Process $launch.FilePath -ArgumentList $launch.ArgumentList
 }
 
+# Puts the Remote Desktop options of one VM or connection (Options has Fullscreen, Multimon, Clipboard, Microphone,
+# Printers, Smartcards, Webauthn and Drives) and the user to sign in as into a config table, for Get-HvmRdpLines
+function Set-HvmRdpOptions($Config, [string]$User, $Options) {
+    $Config.RdpUser = $User
+    $Config.RdpFullscreen = [bool]$Options.Fullscreen; $Config.RdpMultimon = [bool]$Options.Multimon; $Config.RdpClipboard = [bool]$Options.Clipboard
+    $Config.RdpMicrophone = [bool]$Options.Microphone; $Config.RdpPrinters = [bool]$Options.Printers
+    $Config.RdpSmartcards = [bool]$Options.Smartcards; $Config.RdpWebauthn = [bool]$Options.Webauthn; $Config.RdpDrives = "$($Options.Drives)"
+}
+
 function Get-HvmRdpLines([string]$Ip, $Config) {
     $b = { param($v) if ($v) { 1 } else { 0 } }
     $lines = @(
@@ -768,6 +805,13 @@ function Get-HvmRdpLines([string]$Ip, $Config) {
     $lines
 }
 
+# A shallow copy of a config table, so a caller's config stays untouched when a run changes a value
+function Copy-HvmConfig($Config) {
+    $copy = [ordered]@{}
+    foreach ($k in $Config.Keys) { $copy[$k] = $Config[$k] }
+    $copy
+}
+
 # Attaches to a running VM exactly like the .bat files: Remote Desktop, SSH, console or nothing
 function Connect-HvmVm([string]$VMName, $Config) {
     if ($Config.ConnectMode -eq 'console') {
@@ -788,7 +832,10 @@ function Connect-HvmVm([string]$VMName, $Config) {
         $ip = Wait-HvmRdp $VMName $Config.RdpWaitSeconds
         Write-HvmLog "VM is reachable at $ip"
         $rdpFile = Join-Path $env:TEMP "GPU-VM-$VMName.rdp"
-        Get-HvmRdpLines $ip $Config | Set-Content -LiteralPath $rdpFile -Encoding Unicode
+        $vm = Get-HvmVmSettings $VMName $Config.ConfigFile          # the user, screen and sharing of this VM (Edit window)
+        $rdp = Copy-HvmConfig $Config
+        Set-HvmRdpOptions $rdp $vm.RdpUser $vm
+        Get-HvmRdpLines $ip $rdp | Set-Content -LiteralPath $rdpFile -Encoding Unicode
         if ($Config.RdpSign) {
             try {
                 if (Add-HvmRdpSignature $rdpFile) {
@@ -803,13 +850,6 @@ function Connect-HvmVm([string]$VMName, $Config) {
         Write-HvmLog 'Opening Remote Desktop...'
         Start-Process mstsc.exe -ArgumentList "`"$rdpFile`""
     }
-}
-
-# A shallow copy of a config table, so a caller's config stays untouched when a run changes a value
-function Copy-HvmConfig($Config) {
-    $copy = [ordered]@{}
-    foreach ($k in $Config.Keys) { $copy[$k] = $Config[$k] }
-    $copy
 }
 
 # "On": prepare GPU + boot if the VM is off, then attach. Already running = just attach; a paused or saved VM is
