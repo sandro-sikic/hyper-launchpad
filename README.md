@@ -93,6 +93,17 @@ From the host it can also run through PowerShell Direct:
 `Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1 -ArgumentList (Get-Credential)`.
 The first credential signs in to the VM, and the second is the account to sign in automatically.
 
+### Parsec Helper (window)
+
+`src\guest\Parsec Helper.bat` opens a small window that does the same with buttons. Copy the `src\guest` folder into the VM
+and run the .bat file there. It asks for administrator rights itself.
+
+- **Parsec VDD > Download latest:** installs the newest Parsec VDD release from GitHub. It uses the SHA-256 that GitHub
+  publishes when there is one. A newer copy that is already installed is never replaced by an older one.
+- **Parsec > Download Parsec:** downloads the installer from `builds.parsec.app` and runs it, but only when it is validly
+  signed by Parsec (its publisher is Unity Technologies SF, which owns Parsec).
+- **Headless mode switch:** on runs the steps above and asks for the account to sign in automatically; off undoes them.
+  Each card shows what is installed and set up, and a log at the bottom shows each step.
 Auto sign-in means anyone who can open the VM's console gets that user's desktop. On a Hyper-V host, only the host's
 administrators can open it.
 
@@ -130,5 +141,5 @@ not committed), the git files (`.gitignore`, `.gitattributes`, `.githooks\`) and
 | `assets\icon.ico` | the app icon (`tools\New-AppIcon.ps1` draws it) |
 | `launcher\Launcher.cs` | the source of `Hyper-V Manager.exe` (`tools\Build-Launcher.ps1` builds it) |
 | `tools\` | install, uninstall, icon and launcher scripts |
-| `guest\` | scripts to run inside a VM (`Enable-ParsecHeadless.ps1`) |
+| `guest\` | scripts to run inside a VM: `Enable-ParsecHeadless.ps1` and the Parsec Helper window (`ParsecHelper.ps1`, `Parsec Helper.bat`) |
 | `tests\` | Pester tests |

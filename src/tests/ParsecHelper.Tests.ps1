@@ -376,3 +376,21 @@ Describe 'Format-PhStatus' {
         }
     }
 }
+
+Describe 'the Parsec Helper window' {
+    BeforeAll { $gui = Join-Path $PSScriptRoot '..' 'guest' 'ParsecHelper.ps1' }
+    It 'is plain ASCII, so Windows PowerShell 5.1 reads it right without a BOM' {
+        @([IO.File]::ReadAllBytes($gui) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+    }
+    It 'has no syntax errors for Windows PowerShell' {
+        $errors = $null
+        [void][Management.Automation.Language.Parser]::ParseFile($gui, [ref]$null, [ref]$errors)
+        $errors.Count | Should -Be 0
+    }
+    It 'builds its window in Windows PowerShell 5.1 (drawn to a file, nothing is changed)' {
+        $png = Join-Path $TestDrive 'helper.png'
+        & (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $gui -Shot $png 2>&1 | Out-Null
+        Test-Path -LiteralPath $png | Should -BeTrue
+        (Get-Item -LiteralPath $png).Length | Should -BeGreaterThan 1000
+    }
+}
