@@ -5,13 +5,9 @@
 
 .DESCRIPTION
     - Parsec: downloads the installer from parsec.app and runs it (only when it is signed by Parsec).
-    - Parsec VDD: downloads the latest release from GitHub (https://github.com/nomi-san/parsec-vdd) and installs the
-      app to Program Files\ParsecVDisplay and the virtual display driver.
-    - Headless mode switch: on = password sign-in allowed, auto sign-in, the task that keeps the Parsec VDD app
-      running, the Hyper-V Video adapter off (so the virtual display is the only monitor) and the resolution task
-      (see Enable-ParsecHeadless.ps1, which does the work); off = undo that.
-    - Resolution and refresh rate of the virtual display, from the modes the driver has. While headless mode is on, a
-      new choice is saved and set right away.
+    - Virtual display switch: on = installs ParsecVDA - Always Connected (a service that adds a Parsec virtual display
+      at boot, before anybody signs in) with the Parsec Virtual Display driver, and makes that display the main one;
+      off = uninstalls it (the driver stays). See Enable-ParsecHeadless.ps1, which does the work.
 
     Start it with "Hyper Launchpad Helper.bat" next to this file. It asks for administrator rights itself.
 
@@ -23,10 +19,7 @@ param([string]$Shot)
 $guestScript = Join-Path $PSScriptRoot 'Enable-ParsecHeadless.ps1'
 . $guestScript
 
-$installDir = Join-Path $env:ProgramFiles 'ParsecVDisplay'
-$taskName = 'Parsec VDD (headless)'
-
-# Installing drivers, auto sign-in and the task need administrator rights: start again elevated
+# Installing the service and the driver needs administrator rights: start again elevated
 if (-not $Shot -and -not (Test-PhAdmin)) {
     try {
         Start-Process -FilePath (Get-Process -Id $PID).Path -Verb RunAs -ArgumentList @(
@@ -106,7 +99,7 @@ $form.SuspendLayout()
 $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
 $form.AutoScaleMode = 'Dpi'
 $form.Text = 'Hyper Launchpad Helper'
-$form.ClientSize = New-Object System.Drawing.Size(460, 552)
+$form.ClientSize = New-Object System.Drawing.Size(460, 434)
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
 $form.StartPosition = 'CenterScreen'
@@ -145,41 +138,22 @@ function New-ActionButton([string]$Text, $Card) {
 }
 
 [void](New-Label 'Hyper Launchpad Helper' 16 14 300 30 $fontTitle $T.Text $form)
-[void](New-Label 'Parsec and virtual displays for this VM' 17 44 400 20 $font $T.Muted $form)
+[void](New-Label 'Parsec and a virtual display for this VM' 17 44 400 20 $font $T.Muted $form)
 
 $parsecCard = New-Card 76 'Parsec'
 $parsecButton = New-ActionButton 'Download and install' $parsecCard
-$vddCard = New-Card 164 'Parsec VDD'
-$vddButton = New-ActionButton 'Download and install' $vddCard
-$headlessCard = New-Card 252 'Headless mode' 152
+$displayCard = New-Card 164 'Virtual display' 108
 $switch = New-Object PhSwitch
 $switch.SetBounds(368, 27, 46, 24)
 $switch.OnColor = $T.Accent; $switch.OffColor = $T.Off; $switch.KnobColor = $T.Text
-$headlessCard.Panel.Controls.Add($switch)
-$headlessCard.Status.Width = 340
-
-function New-Combo([int]$X, [int]$W) {
-    $c = New-Object System.Windows.Forms.ComboBox
-    $c.DropDownStyle = 'DropDownList'; $c.FlatStyle = 'Flat'; $c.MaxDropDownItems = 16
-    $c.BackColor = $T.Field; $c.ForeColor = $T.Text; $c.Font = $font; $c.Cursor = 'Hand'
-    $c.SetBounds($X, 84, $W, 24)
-    $headlessCard.Panel.Controls.Add($c)
-    $c
-}
-[void](New-Label 'Resolution' 14 87 74 20 $font $T.Muted $headlessCard.Panel)
-$resolutionBox = New-Combo 90 196
-[void](New-Label 'Hz' 300 87 24 20 $font $T.Muted $headlessCard.Panel)
-$rateBox = New-Combo 326 88
-$displayStatus = New-Label '' 14 120 400 22 $font $T.Muted $headlessCard.Panel
-
-# The modes of the driver; the resolution list shows "2560 x 1440  (2K)", the refresh rate list the rates it has
-$modes = @(Get-PhDisplayModes)
-foreach ($m in $modes) { [void]$resolutionBox.Items.Add($(if ($m.Name) { '{0} x {1}  ({2})' -f $m.Width, $m.Height, $m.Name } else { '{0} x {1}' -f $m.Width, $m.Height })) }
+$displayCard.Panel.Controls.Add($switch)
+$displayCard.Status.Width = 340
+$displayStatus = New-Label '' 14 76 400 22 $font $T.Muted $displayCard.Panel
 
 $log = New-Object System.Windows.Forms.TextBox
 $log.Multiline = $true; $log.ReadOnly = $true; $log.ScrollBars = 'Vertical'; $log.BorderStyle = 'None'
 $log.BackColor = $T.Field; $log.ForeColor = $T.Muted; $log.Font = $fontLog
-$log.SetBounds(16, 416, 428, 120)
+$log.SetBounds(16, 288, 428, 130)
 $form.Controls.Add($log)
 $form.ResumeLayout($false)
 
@@ -187,57 +161,18 @@ function Add-Log([string]$Line) {
     $log.AppendText(("[{0:HH:mm:ss}] {1}" -f (Get-Date), $Line) + [Environment]::NewLine)
 }
 
-# Fills the refresh rate list with the rates of the chosen resolution, keeping the rate when it has it (else 60 Hz).
-# $script:Filling stops the lists from saving a resolution while they are filled.
-$script:Filling = $false
-function Set-RateList([int]$Hz) {
-    $script:Filling = $true
-    try {
-        $rateBox.Items.Clear()
-        $rates = @($modes[$resolutionBox.SelectedIndex].Rates)
-        foreach ($r in $rates) { [void]$rateBox.Items.Add("$r") }
-        $i = [array]::IndexOf($rates, $Hz)
-        $rateBox.SelectedIndex = $(if ($i -ge 0) { $i } else { [array]::IndexOf($rates, 60) })
-    } finally { $script:Filling = $false }
-}
-
-# Shows a resolution ("2560x1440@60") in the two lists
-function Select-Resolution([string]$Text) {
-    $mode = ConvertTo-PhDisplayMode $Text
-    $script:Filling = $true
-    try {
-        for ($i = 0; $i -lt $modes.Count; $i++) {
-            if ($modes[$i].Width -eq $mode.Width -and $modes[$i].Height -eq $mode.Height) { $resolutionBox.SelectedIndex = $i }
-        }
-    } finally { $script:Filling = $false }
-    Set-RateList $mode.Hz
-}
-
-# The resolution chosen in the two lists, as "2560x1440@60"
-function Get-ChosenResolution {
-    $m = $modes[$resolutionBox.SelectedIndex]
-    '{0}x{1}@{2}' -f $m.Width, $m.Height, $rateBox.SelectedItem
-}
-
-$script:ShownSaved = $false
 function Update-Status {
-    $status = Get-PhStatus $installDir $taskName
-    $text = Format-PhStatus $status
-    $vddCard.Status.Text = $text.Vdd
+    $text = Format-PhStatus (Get-PhStatus)
     $parsecCard.Status.Text = $text.Parsec
-    $headlessCard.Status.Text = $text.Headless
+    $displayCard.Status.Text = $text.VirtualDisplay
     $displayStatus.Text = $text.Display
-    $switch.Checked = $text.Headless.StartsWith('On')
+    $switch.Checked = $text.VirtualDisplay.StartsWith('On')
     $switch.Invalidate()
-    if (-not $script:ShownSaved) {                            # once, at the start: show the saved resolution
-        $script:ShownSaved = $true
-        Select-Resolution $(if ($status.Resolution) { $status.Resolution } else { Get-PhDefaultResolution })
-    }
 }
 
 function Set-Busy([bool]$Busy) {
     $script:Busy = $Busy
-    foreach ($c in $vddButton, $parsecButton, $switch, $resolutionBox, $rateBox) { $c.Enabled = -not $Busy }
+    foreach ($c in $parsecButton, $switch) { $c.Enabled = -not $Busy }
     $form.UseWaitCursor = $Busy
 }
 
@@ -284,11 +219,6 @@ $timer.Add_Tick({
     }
 })
 
-$vddButton.Add_Click({
-    Start-PhJob 'Installing the latest Parsec VDD from GitHub...' `
-        'param($Dir) Install-PhParsecVdd -InstallDir $Dir -Dependency (Get-PhLatestDependency) | Out-Null' @{ Dir = $installDir }
-})
-
 $parsecButton.Add_Click({
     Start-PhJob 'Downloading Parsec from parsec.app...' 'Install-PhParsecClient'
 })
@@ -297,45 +227,14 @@ $switch.Add_Click({
     if ($script:Busy) { return }
     if ($switch.Checked) {
         $answer = [System.Windows.Forms.MessageBox]::Show($form,
-            "Turn headless mode off?`n`nAuto sign-in is turned off, the tasks are deleted and the Hyper-V Video adapter is turned back on. Parsec VDD stays installed.",
+            "Turn the virtual display off?`n`nParsecVDA - Always Connected is uninstalled, so there is no Parsec virtual display after the next restart. The driver stays installed.",
             'Hyper Launchpad Helper', 'YesNo', 'Question')
         if ($answer -ne 'Yes') { return }
-        Start-PhJob 'Turning headless mode off...' 'param($TaskName) Invoke-PhMain -Remove -TaskName $TaskName' @{ TaskName = $taskName }
+        Start-PhJob 'Turning the virtual display off...' 'Invoke-PhMain -Remove'
     } else {
-        $cred = $null
-        try {
-            $cred = Get-Credential -UserName ([Security.Principal.WindowsIdentity]::GetCurrent().Name) `
-                -Message 'The account to sign in automatically when the VM starts'
-        } catch { }
-        if (-not $cred) { Add-Log 'Headless mode was not turned on: no account was given.'; return }
-        Start-PhJob 'Turning headless mode on...' 'param($Credential, $TaskName, $Dir, $Resolution) Invoke-PhMain -Credential $Credential -TaskName $TaskName -InstallDir $Dir -Resolution $Resolution' `
-            @{ Credential = $cred; TaskName = $taskName; Dir = $installDir; Resolution = (Get-ChosenResolution) }
+        Start-PhJob 'Turning the virtual display on...' 'Invoke-PhMain'
     }
 })
-
-# A new resolution or refresh rate is saved and set in the background while headless mode is on (when it is off, it
-# is used when headless mode is turned on). Waits a moment, so going through the list sets only the last choice.
-$applyTimer = New-Object System.Windows.Forms.Timer
-$applyTimer.Interval = 600
-$applyTimer.Add_Tick({
-    $applyTimer.Stop()
-    if ($script:Busy -or -not $switch.Checked) { return }
-    $chosen = Get-ChosenResolution
-    Start-PhJob "Setting the virtual display to $chosen..." 'param($Resolution) Update-PhResolution $Resolution' @{ Resolution = $chosen }
-})
-function Request-Apply {
-    if ($script:Filling -or -not $switch.Checked) { return }
-    $applyTimer.Stop(); $applyTimer.Start()
-}
-$resolutionBox.Add_SelectedIndexChanged({
-    if ($script:Filling) { return }
-    $hz = if ($rateBox.SelectedItem) { [int]"$($rateBox.SelectedItem)" } else { 60 }
-    Set-RateList $hz
-    Request-Apply
-})
-$rateBox.Add_SelectedIndexChanged({ Request-Apply })
-
-Select-Resolution (Get-PhDefaultResolution)                     # until the saved one is read
 
 $form.Add_HandleCreated({ try { [PhWin]::DarkTitle($form.Handle) } catch { } })
 $form.Add_Shown({

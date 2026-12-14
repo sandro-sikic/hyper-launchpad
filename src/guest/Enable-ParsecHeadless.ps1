@@ -1,105 +1,59 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Makes a VM ready for Parsec without anybody signing in: installs Parsec VDD, signs a user in by itself, and keeps
-    the Parsec VDD app running.
+    Gives a VM a Parsec virtual display that is always there, from boot on, without anybody signing in: installs
+    ParsecVDA - Always Connected (https://github.com/timminator/ParsecVDA-Always-Connected).
 
 .DESCRIPTION
-    Run this INSIDE the VM (the guest), from an elevated PowerShell. It does what the Parsec VDD README advises for
-    "Headless before user login" (https://github.com/nomi-san/parsec-vdd):
+    Run this INSIDE the VM (the guest), from an elevated PowerShell. It:
 
-    1. Installs the dependency: the ParsecVDisplay app (to Program Files\ParsecVDisplay) and the Parsec Virtual Display
-       driver, from the pinned release below. The download is checked against its SHA-256 before anything runs.
-    2. Allows signing in with a password: turns off "For improved security, only allow Windows Hello sign-in", which
-       stops Windows from signing a user in by itself.
-    3. Turns on auto sign-in for the given account. The password is kept as the LSA secret Windows reads for this
-       (like Sysinternals Autologon does), never as plain text in the registry.
-    4. Registers a Task Scheduler task that starts the app in the tray when that user signs in, and starts it again
-       within a minute whenever it is not running. The app's "Fallback display" and "Keep screen on" options are
-       turned on for that user.
-    5. Turns off the Microsoft Hyper-V Video display adapter inside Windows. The app's "Fallback display" only adds a
-       virtual display when Windows has no monitor at all, and the Hyper-V monitor always counts as one. With it off,
-       the Parsec virtual display is the only monitor, from sign-in on, so Parsec finds it ready. Remote Desktop and
-       Hyper-V Enhanced Session do not use this adapter and keep working; only the basic Hyper-V console (VMConnect
-       without Enhanced Session) stays black once Windows has started. Keep it with -KeepHyperVVideo.
-    6. Saves the resolution of the virtual display (-Resolution, e.g. 2560x1440@60) and registers a second task that
-       sets it at each sign-in, once the virtual display is there. A copy of this script next to the app does that.
+    1. Removes what older versions of this script set up, when it is there: the tasks "Parsec VDD (headless)" and
+       "Parsec VDD (resolution)", auto sign-in and its saved password, and the "only allow Windows Hello sign-in"
+       change. It turns the Microsoft Hyper-V Video adapter back on if they had turned it off.
+    2. Installs ParsecVDA - Always Connected, the pinned release below, checked against its SHA-256 (the installer is
+       self-signed, so its signature proves nothing). It is a Windows service that adds one Parsec virtual display at
+       boot, before anybody signs in, also next to the Hyper-V monitor, and adds it again after sleep or a driver crash.
+       Its installer also installs the Parsec Virtual Display driver; that step is skipped when the driver is there.
+    3. Gives its folder the usual Program Files permissions: its installer lets Everyone change it, and the service runs
+       as SYSTEM from there.
+    4. Makes sure the service starts with Windows and is running.
+    5. Makes the Parsec virtual display the main display, so Parsec shows it (only from a signed-in desktop session,
+       such as the Hyper Launchpad Helper window; Windows keeps it for the next boots).
 
-    Undo it with -Remove (turns auto sign-in off, deletes the task, allows Windows Hello-only sign-in again and turns
-    the Hyper-V Video adapter back on; the app and the driver stay installed).
+    Undo it with -Remove: uninstalls ParsecVDA - Always Connected (the driver stays installed).
 
-    From the host you can also run it through PowerShell Direct, without opening the VM:
-        Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1 `
-            -ArgumentList (Get-Credential)
+    From the host you can also run it through PowerShell Direct (step 5 is then skipped):
+        Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1
 
-.PARAMETER Credential
-    The account to sign in automatically, with its password. The user name can be "user", ".\user", "DOMAIN\user", or
-    the e-mail of a Microsoft account. Asked for when not given (the current user is suggested).
-
-.PARAMETER InstallDir
-    Where the app goes. Default: %ProgramFiles%\ParsecVDisplay (only administrators can change it there, and the task
-    runs the app with the user's highest rights).
-
-.PARAMETER TaskName
-    The name of the Task Scheduler task. Default: "Parsec VDD (headless)".
+    In Parsec on the VM, keep Settings > Host > "Fallback to Virtual Display" off and Privacy Mode off.
 
 .PARAMETER Remove
-    Undo the sign-in changes and delete the task.
-
-.PARAMETER SkipInstall
-    Do not install or update the app and the driver (they must already be in -InstallDir).
-
-.PARAMETER SkipCredentialCheck
-    Do not check the password with Windows before saving it (for an account Windows cannot check offline).
-
-.PARAMETER KeepHyperVVideo
-    Leave the Hyper-V Video adapter on (step 5 is skipped). The app then adds no virtual display by itself.
-
-.PARAMETER Resolution
-    The resolution and refresh rate of the virtual display, as WIDTHxHEIGHT@HZ (e.g. 1920x1080@60, 3840x2160@144); one
-    of the display modes the Parsec VDD driver has built in. Without it, a resolution saved before is kept.
-
-.PARAMETER ApplyResolution
-    Only set the saved resolution on the virtual display, waiting for it to appear (what the resolution task runs).
+    Uninstall ParsecVDA - Always Connected.
 #>
 [CmdletBinding()]
-param(
-    [Parameter(Position = 0)][pscredential]$Credential,
-    [string]$InstallDir,                 # the defaults are in Invoke-PhMain
-    [string]$TaskName,
-    [switch]$Remove,
-    [switch]$SkipInstall,
-    [switch]$SkipCredentialCheck,
-    [switch]$KeepHyperVVideo,
-    [string]$Resolution,
-    [switch]$ApplyResolution
-)
+param([switch]$Remove)
 
-# The text of this script. A copy of it goes next to the app for the resolution task; this also works when the script
-# was sent with Invoke-Command -FilePath, where there is no file to copy.
-$script:PhSelf = "$($MyInvocation.MyCommand.ScriptBlock)"
-$script:PhSettingsKey = 'HKLM:\SOFTWARE\HyperLaunchpad\ParsecVdd'               # the saved resolution
+$script:PhServiceName = 'ParsecVDAAC'
+$script:PhVddHardwareId = 'Root\Parsec\VDA'
 $script:PhMonitorId = 'PSCCDD0'                                                 # the monitor of a Parsec virtual display
 $script:PhHyperVVideoId = 'VMBUS\{DA0A7802-E377-4AAC-8E77-0558EB1073F8}'     # the hardware id of Hyper-V synthetic video
-
+$script:PhUninstallKeys = @(                                                    # where its installer registers itself
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{4EC2E655-53B0-4B4A-A3C9-42C445FA22CE}_is1',
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{4EC2E655-53B0-4B4A-A3C9-42C445FA22CE}_is1')
 $script:PhWinlogonKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $script:PhPasswordLessKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device'
-$script:PhProfileListKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
-$script:PhUsersRoot = 'Registry::HKEY_USERS'
+$script:PhLegacySettingsKey = 'HKLM:\SOFTWARE\HyperLaunchpad\ParsecVdd'
+$script:PhLegacyTasks = @('Parsec VDD (headless)', 'Parsec VDD (resolution)')
 
-# The pinned dependency: the portable release of the ParsecVDisplay app. The zip holds the app and the signed Parsec VDD
-# driver setup. To update it, change all of these together (Sha256 is Get-FileHash of the downloaded zip).
+# The pinned dependency: the installer of ParsecVDA - Always Connected. To update it, change all of these together
+# (Sha256 is Get-FileHash of the downloaded file; GitHub publishes none for it).
 function Get-PhDependency {
     [pscustomobject]@{
-        Name        = 'ParsecVDisplay'
-        Version     = '0.45.1'
-        Url         = 'https://github.com/nomi-san/parsec-vdd/releases/download/v0.45.1/ParsecVDisplay-v0.45-portable.zip'
-        FileName    = 'ParsecVDisplay-v0.45-portable.zip'
-        Sha256      = '9792E4121D85ED3E4C40C2D8BA36EC8657E13227A8357D719D923E801238CCDD'
-        AppExe      = 'ParsecVDisplay.exe'
-        DriverSetup = 'parsec-vdd-0.45.0.0.exe'
-        HardwareId  = 'Root\Parsec\VDA'
-        SettingsKey = 'SOFTWARE\ParsecVDisplay'
+        Name     = 'ParsecVDA - Always Connected'
+        Version  = '1.4.1'
+        Url      = 'https://github.com/timminator/ParsecVDA-Always-Connected/releases/download/v1.4.1/ParsecVDA.-.Always.Connected-v1.4.1-setup-x64.exe'
+        FileName = 'ParsecVDA-Always-Connected-v1.4.1-setup-x64.exe'
+        Sha256   = '76F25589CCA93F8E98C3D0782BB7D4225440CBD996796061895093A060FFD3F3'
     }
 }
 
@@ -113,117 +67,121 @@ function Test-PhAdmin {
     (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# The Windows calls PowerShell has no command for: the LSA secret that holds the auto sign-in password, and checking a
-# password. Returned as an object so the tests can hand in a fake one.
-function Get-PhNative {
-    if (-not ('ParsecHeadless.Native' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-namespace ParsecHeadless {
-    public class Native {
-        [StructLayout(LayoutKind.Sequential)]
-        struct LsaString { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
-        [StructLayout(LayoutKind.Sequential)]
-        struct LsaAttributes { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
-        [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref LsaAttributes attributes, uint access, out IntPtr policy);
-        [DllImport("advapi32.dll")] static extern uint LsaStorePrivateData(IntPtr policy, ref LsaString key, IntPtr data);
-        [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
-        [DllImport("advapi32.dll")] static extern int LsaNtStatusToWinError(uint status);
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern bool LogonUser(string user, string domain, string password, int type, int provider, out IntPtr token);
-        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
-
-        const uint PolicyCreateSecret = 0x20;
-        const uint StatusObjectNameNotFound = 0xC0000034;
-
-        static LsaString ToLsa(string s) {
-            var r = new LsaString();
-            r.Buffer = Marshal.StringToHGlobalUni(s);
-            r.Length = (ushort)(s.Length * 2);
-            r.MaximumLength = (ushort)(s.Length * 2 + 2);
-            return r;
-        }
-
-        // Stores an LSA private secret; a null value deletes it.
-        public void StoreSecret(string name, string value) {
-            var attributes = new LsaAttributes();
-            attributes.Length = Marshal.SizeOf(typeof(LsaAttributes));
-            IntPtr policy;
-            uint status = LsaOpenPolicy(IntPtr.Zero, ref attributes, PolicyCreateSecret, out policy);
-            if (status != 0) throw new Win32Exception(LsaNtStatusToWinError(status));
-            var key = ToLsa(name);
-            var data = new LsaString();
-            IntPtr dataPtr = IntPtr.Zero;
-            try {
-                if (value != null) {
-                    data = ToLsa(value);
-                    dataPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(LsaString)));
-                    Marshal.StructureToPtr(data, dataPtr, false);
-                }
-                status = LsaStorePrivateData(policy, ref key, dataPtr);
-                if (status != 0 && !(value == null && status == StatusObjectNameNotFound))
-                    throw new Win32Exception(LsaNtStatusToWinError(status));
-            } finally {
-                Marshal.FreeHGlobal(key.Buffer);
-                if (data.Buffer != IntPtr.Zero) {
-                    Marshal.Copy(new byte[data.MaximumLength], 0, data.Buffer, data.MaximumLength);
-                    Marshal.FreeHGlobal(data.Buffer);
-                }
-                if (dataPtr != IntPtr.Zero) Marshal.FreeHGlobal(dataPtr);
-                LsaClose(policy);
-            }
-        }
-
-        // True when Windows accepts the password for an interactive sign-in.
-        public bool ValidateLogon(string user, string domain, string password) {
-            IntPtr token;
-            if (!LogonUser(user, domain, password, 2, 0, out token)) return false;
-            CloseHandle(token);
-            return true;
-        }
-    }
-}
-'@
-    }
-    New-Object ParsecHeadless.Native
-}
-
-# "user", ".\user", "DOMAIN\user" or "someone@example.com" (a Microsoft account) -> the domain and user name Winlogon
-# wants. A bare or ".\" name is an account of this computer.
-function Split-PhUserName([string]$UserName, [string]$ComputerName = $env:COMPUTERNAME) {
-    $name = "$UserName".Trim()
-    if (-not $name) { throw 'A user name is needed.' }
-    if ($name.Contains('\')) {
-        $domain, $user = $name.Split([char]'\', 2)
-        if (-not $domain -or -not $user -or $user.Contains('\')) { throw "'$UserName' is not a valid user name. Use user, DOMAIN\user or an e-mail address." }
-        if ($domain -eq '.') { $domain = $ComputerName }
-    } elseif ($name.Contains('@')) {
-        $domain, $user = 'MicrosoftAccount', $name
-    } else {
-        $domain, $user = $ComputerName, $name
-    }
-    if ($user.IndexOfAny([char[]]'/[]:;|=,+*?<>"') -ge 0) { throw "'$UserName' has characters a Windows user name cannot have." }
-    [pscustomobject]@{ Domain = $domain; User = $user }
-}
-
-# The account's SID and the name Windows knows it by (for a Microsoft account, the local name, e.g. PC\sandr).
-function Resolve-PhAccount([string]$Domain, [string]$User) {
-    try {
-        $sid = (New-Object Security.Principal.NTAccount($Domain, $User)).Translate([Security.Principal.SecurityIdentifier])
-    } catch {
-        throw "The account '$Domain\$User' was not found on this computer."
-    }
-    [pscustomobject]@{ Sid = $sid.Value; Name = $sid.Translate([Security.Principal.NTAccount]).Value }
+# "0.45.1", "v0.46" or "1" -> a [version]; $null when it is not a version.
+function ConvertTo-PhVersion([string]$Text) {
+    $t = "$Text".Trim().TrimStart('v', 'V')
+    if ($t -match '^\d+$') { $t += '.0' }
+    $v = $null
+    if ([version]::TryParse($t, [ref]$v)) { $v } else { $null }
 }
 
 function Test-PhDriverInstalled {
-    $hwid = (Get-PhDependency).HardwareId
     $found = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
-        @($_.HardwareID) -contains $hwid -or "$($_.FriendlyName)" -like 'Parsec Virtual Display*' })
+        @($_.HardwareID) -contains $script:PhVddHardwareId -or "$($_.FriendlyName)" -like 'Parsec Virtual Display*' })
     $found.Count -gt 0
 }
+
+# ---------- ParsecVDA - Always Connected ----------
+
+# Where it is installed: its version, folder and uninstaller; $null when it is not installed.
+function Get-PhInstall {
+    foreach ($key in $script:PhUninstallKeys) {
+        $p = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+        if (-not $p) { continue }
+        $uninstaller = "$($p.UninstallString)".Trim().Trim('"')
+        $dir = "$($p.InstallLocation)".Trim().Trim('"').TrimEnd('\')
+        if (-not $dir -and $uninstaller) { $dir = Split-Path -Parent $uninstaller }
+        return [pscustomobject]@{ Version = ConvertTo-PhVersion $p.DisplayVersion; Dir = $dir; Uninstaller = $uninstaller }
+    }
+    $null
+}
+
+# 'Running', 'Stopped' (or another state of the service), or $null when there is no service.
+function Get-PhServiceState {
+    $s = Get-Service -Name $script:PhServiceName -ErrorAction SilentlyContinue
+    if ($s) { "$($s.Status)" } else { $null }
+}
+
+# Waits up to TimeoutSeconds until the service is in that state ('Running', or $null for gone); returns whether it is.
+function Wait-PhServiceState([AllowNull()][string]$State, [int]$TimeoutSeconds = 30) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        if ("$(Get-PhServiceState)" -eq "$State") { return $true }
+        if ((Get-Date) -ge $deadline) { return $false }
+        Start-Sleep -Seconds 1
+    }
+}
+
+# The installer's command line: silent, no restart, and without its driver step when the driver is there already.
+function Get-PhInstallerArguments([bool]$DriverInstalled) {
+    $a = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+    if ($DriverInstalled) { $a += '/MERGETASKS="!install_vdd"' }
+    $a
+}
+
+# Gives the folder the permissions it inherits from Program Files (administrators and SYSTEM may change it, users may
+# only read it), instead of the "Everyone: full control" its installer sets.
+function Reset-PhFolderAccess([string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { throw "The folder $Dir is missing." }
+    & (Join-Path $env:SystemRoot 'System32\icacls.exe') $Dir /reset /T /Q 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not reset the permissions of $Dir (icacls exit code $LASTEXITCODE)." }
+}
+
+# Installs the pinned release unless the same or a newer version is there. Returns the install.
+function Install-PhAlwaysConnected($Dependency) {
+    if (-not $Dependency) { $Dependency = Get-PhDependency }
+    $installed = Get-PhInstall
+    $wanted = ConvertTo-PhVersion $Dependency.Version
+    if ($installed -and $installed.Version -and $installed.Version -ge $wanted -and (Get-PhServiceState)) {
+        Write-Host "$($Dependency.Name) $($installed.Version) is already installed."
+    } else {
+        $work = Join-Path ([IO.Path]::GetTempPath()) ("parsec-vda-ac-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        try {
+            $setup = Join-Path $work $Dependency.FileName
+            Write-Host "Downloading $($Dependency.Name) $($Dependency.Version)..."
+            Invoke-WebRequest -Uri $Dependency.Url -OutFile $setup -UseBasicParsing -ErrorAction Stop
+            if (-not (Test-PhSha256 $setup $Dependency.Sha256)) { throw "The download of $($Dependency.Url) does not match its expected SHA-256; it was not run." }
+            $driver = [bool](Test-PhDriverInstalled)
+            Write-Host $(if ($driver) { "Installing $($Dependency.Name) (the driver is there already)..." } else { "Installing $($Dependency.Name) and the Parsec Virtual Display driver..." })
+            $p = Start-Process -FilePath $setup -ArgumentList (Get-PhInstallerArguments $driver) -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "The installer of $($Dependency.Name) failed (exit code $($p.ExitCode))." }
+        } finally {
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $installed = Get-PhInstall
+        if (-not $installed) { throw "The installer finished, but $($Dependency.Name) is not registered as installed." }
+        Write-Host "Installed $($Dependency.Name) $($installed.Version) to $($installed.Dir)."
+    }
+    if (-not (Test-PhDriverInstalled)) { throw 'The Parsec Virtual Display driver is not installed. Restart the VM and try again.' }
+    Reset-PhFolderAccess $installed.Dir
+    Write-Host "Only administrators can change $($installed.Dir) now."
+    $installed
+}
+
+# Makes sure the service starts with Windows and runs now.
+function Start-PhService {
+    if (-not (Get-PhServiceState)) { throw "The service $script:PhServiceName is missing." }
+    Set-Service -Name $script:PhServiceName -StartupType Automatic -ErrorAction Stop
+    if ((Get-PhServiceState) -ne 'Running') {
+        Start-Service -Name $script:PhServiceName -ErrorAction Stop
+        if (-not (Wait-PhServiceState 'Running' 30)) { throw "The service $script:PhServiceName did not start." }
+    }
+    Write-Host 'The ParsecVDA - Always Connected service is running and starts with Windows.'
+}
+
+# Uninstalls it with its own uninstaller (which stops and removes the service). Returns $false when it was not there.
+function Uninstall-PhAlwaysConnected {
+    $installed = Get-PhInstall
+    if (-not $installed -or -not $installed.Uninstaller) { return $false }
+    if (-not (Test-Path -LiteralPath $installed.Uninstaller)) { throw "The uninstaller $($installed.Uninstaller) is missing." }
+    $p = Start-Process -FilePath $installed.Uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "The uninstaller failed (exit code $($p.ExitCode))." }
+    if (-not (Wait-PhServiceState $null 30)) { throw "The uninstaller finished, but the service $script:PhServiceName is still there." }
+    $true
+}
+
+# ---------- Hyper-V Video ----------
 
 # The Microsoft Hyper-V Video adapter of this VM (present, on or off), or $null when there is none (not a Hyper-V VM).
 function Get-PhHyperVVideo {
@@ -238,72 +196,18 @@ function Get-PhHyperVVideoState($Device) {
     if ("$($Device.ConfigManagerErrorCode)" -in @('22', 'CM_PROB_DISABLED')) { 'Off' } else { 'On' }
 }
 
-# Turns the Hyper-V Video adapter on or off. Returns its state afterwards ($null when the VM has none).
-function Set-PhHyperVVideo([bool]$Enabled) {
+# Turns the Hyper-V Video adapter back on when it is off. Returns $true when it did.
+function Enable-PhHyperVVideo {
     $device = Get-PhHyperVVideo
-    $state = Get-PhHyperVVideoState $device
-    if (-not $state) { return $null }
-    if ($Enabled -and $state -eq 'Off') {
-        Enable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop
-        return 'On'
-    }
-    if (-not $Enabled -and $state -eq 'On') {
-        Disable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop
-        return 'Off'
-    }
-    $state
+    if ((Get-PhHyperVVideoState $device) -ne 'Off') { return $false }
+    Enable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop
+    $true
 }
 
-# The display modes the Parsec VDD driver has built in ("Preset display modes" in its README): one entry per
-# resolution, with its common name and its refresh rates.
-function Get-PhDisplayModes {
-    $all = '24,30,60,144,240'; $high = '60,144,240'
-    @(
-        @(4096, 2160, 'DCI 4K', $all), @(3840, 2160, '4K UHD', $all), @(3840, 1600, 'UltraWide', $all),
-        @(3840, 1080, 'UltraWide', $all), @(3440, 1440, 'UltraWide', $all), @(3240, 2160, '', '60'),
-        @(3200, 1800, '3K', $all), @(3000, 2000, '', '60'), @(2880, 1800, '2.8K', '60'), @(2880, 1620, '2.8K', $all),
-        @(2736, 1824, '', '60'), @(2560, 1600, '2K', $all), @(2560, 1440, '2K', $all), @(2560, 1080, 'UltraWide', $all),
-        @(2496, 1664, '', '60'), @(2256, 1504, '', '60'), @(2048, 1152, '', $high), @(1920, 1200, 'FHD', $high),
-        @(1920, 1080, 'FHD', $all), @(1800, 1200, 'FHD', '60'), @(1680, 1050, 'HD+', $high), @(1600, 1200, 'HD+', $all),
-        @(1600, 900, 'HD+', $high), @(1440, 900, 'HD', $high), @(1366, 768, '', $high), @(1280, 800, 'HD', $high),
-        @(1280, 720, 'HD', $high)
-    ) | ForEach-Object {
-        [pscustomobject]@{ Width = $_[0]; Height = $_[1]; Name = $_[2]; Rates = [int[]]($_[3] -split ',') }
-    }
-}
+# ---------- Displays ----------
 
-# The default resolution: what the driver itself uses.
-function Get-PhDefaultResolution { '1920x1080@60' }
-
-# "2560x1440@60" (spaces and an upper-case X are fine) -> the mode; throws for text that is not a mode the driver has.
-function ConvertTo-PhDisplayMode([string]$Text) {
-    $t = "$Text" -replace '\s', ''
-    if ($t -notmatch '^(\d{1,5})[xX](\d{1,5})@(\d{1,3})$') { throw "'$Text' is not a resolution. Write it as WIDTHxHEIGHT@HZ, for example $(Get-PhDefaultResolution)." }
-    $w, $h, $hz = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3]
-    $mode = Get-PhDisplayModes | Where-Object { $_.Width -eq $w -and $_.Height -eq $h }
-    if (-not $mode) { throw "The Parsec virtual display has no ${w}x$h resolution." }
-    if ($mode.Rates -notcontains $hz) { throw "The Parsec virtual display has ${w}x$h only at $($mode.Rates -join ', ') Hz, not $hz Hz." }
-    [pscustomobject]@{ Width = $w; Height = $h; Hz = $hz }
-}
-
-function Format-PhDisplayMode($Mode) { '{0}x{1}@{2}' -f $Mode.Width, $Mode.Height, $Mode.Hz }
-
-# The saved resolution ("2560x1440@60"), or $null when none is saved or it is not valid.
-function Get-PhSavedResolution {
-    $v = (Get-ItemProperty -LiteralPath $script:PhSettingsKey -ErrorAction SilentlyContinue).Resolution
-    if (-not $v) { return $null }
-    try { Format-PhDisplayMode (ConvertTo-PhDisplayMode $v) } catch { $null }
-}
-
-function Set-PhSavedResolution([string]$Resolution) {
-    $text = Format-PhDisplayMode (ConvertTo-PhDisplayMode $Resolution)
-    if (-not (Test-Path -LiteralPath $script:PhSettingsKey)) { New-Item -Path $script:PhSettingsKey -Force | Out-Null }
-    New-ItemProperty -LiteralPath $script:PhSettingsKey -Name 'Resolution' -Value $text -PropertyType String -Force | Out-Null
-    $text
-}
-
-# The Windows display calls PowerShell has no command for: find the display a monitor is on, read and set its mode.
-# Returned as an object so the tests can hand in a fake one.
+# The Windows display calls PowerShell has no command for: find the display a monitor is on, read its mode, see which
+# display is the main one and make one the main one. Returned as an object so the tests can hand in a fake one.
 function Get-PhScreen {
     if (-not ('ParsecHeadless.Screen' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -334,21 +238,35 @@ namespace ParsecHeadless {
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string device, uint index, ref DisplayDevice info, uint flags);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int mode, ref DevMode info);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string device, ref DevMode mode, IntPtr hwnd, uint flags, IntPtr param);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string device, IntPtr mode, IntPtr hwnd, uint flags, IntPtr param);
 
-        const int AttachedToDesktop = 1, CurrentSettings = -1;
-        const int FieldWidth = 0x80000, FieldHeight = 0x100000, FieldFrequency = 0x400000;
-        const uint UpdateRegistry = 1;
+        const int AttachedToDesktop = 1, PrimaryDevice = 4, CurrentSettings = -1, FieldPosition = 0x20;
+        const uint UpdateRegistry = 1, SetPrimary = 0x10, NoReset = 0x10000000;
 
-        // The display (\\.\DISPLAYn) showing a monitor whose id contains monitorId, or null.
-        public string Find(string monitorId) {
+        // The displays (\\.\DISPLAYn) that are part of the desktop.
+        string[] Attached() {
+            var list = new System.Collections.Generic.List<string>();
             var adapter = new DisplayDevice(); adapter.cb = Marshal.SizeOf(adapter);
-            for (uint i = 0; EnumDisplayDevices(null, i, ref adapter, 0); i++) {
-                if ((adapter.StateFlags & AttachedToDesktop) == 0) continue;
+            for (uint i = 0; EnumDisplayDevices(null, i, ref adapter, 0); i++)
+                if ((adapter.StateFlags & AttachedToDesktop) != 0) list.Add(adapter.DeviceName);
+            return list.ToArray();
+        }
+
+        // The display showing a monitor whose id contains monitorId, or null.
+        public string Find(string monitorId) {
+            foreach (var name in Attached()) {
                 var monitor = new DisplayDevice(); monitor.cb = Marshal.SizeOf(monitor);
-                for (uint j = 0; EnumDisplayDevices(adapter.DeviceName, j, ref monitor, 0); j++) {
-                    if ((monitor.DeviceID ?? "").IndexOf(monitorId, StringComparison.OrdinalIgnoreCase) >= 0) return adapter.DeviceName;
-                }
+                for (uint j = 0; EnumDisplayDevices(name, j, ref monitor, 0); j++)
+                    if ((monitor.DeviceID ?? "").IndexOf(monitorId, StringComparison.OrdinalIgnoreCase) >= 0) return name;
             }
+            return null;
+        }
+
+        // The main display, or null.
+        public string Primary() {
+            var adapter = new DisplayDevice(); adapter.cb = Marshal.SizeOf(adapter);
+            for (uint i = 0; EnumDisplayDevices(null, i, ref adapter, 0); i++)
+                if ((adapter.StateFlags & (AttachedToDesktop | PrimaryDevice)) == (AttachedToDesktop | PrimaryDevice)) return adapter.DeviceName;
             return null;
         }
 
@@ -359,13 +277,23 @@ namespace ParsecHeadless {
             return new int[] { m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency };
         }
 
-        // Sets the mode and saves it for the display; returns the DISP_CHANGE code (0 = done).
-        public int SetMode(string device, int width, int height, int hz) {
-            var m = new DevMode(); m.dmSize = (short)Marshal.SizeOf(m);
-            if (!EnumDisplaySettings(device, CurrentSettings, ref m)) return -1;
-            m.dmPelsWidth = width; m.dmPelsHeight = height; m.dmDisplayFrequency = hz;
-            m.dmFields = FieldWidth | FieldHeight | FieldFrequency;
-            return ChangeDisplaySettingsEx(device, ref m, IntPtr.Zero, UpdateRegistry, IntPtr.Zero);
+        // Makes a display the main one: moves it to 0,0 and the others by as much, so the layout stays the same.
+        // Saved for the next boots. Returns the DISP_CHANGE code (0 = done).
+        public int MakePrimary(string device) {
+            var target = new DevMode(); target.dmSize = (short)Marshal.SizeOf(target);
+            if (!EnumDisplaySettings(device, CurrentSettings, ref target)) return -1;
+            int dx = target.dmPositionX, dy = target.dmPositionY;
+            foreach (var name in Attached()) {
+                var m = new DevMode(); m.dmSize = (short)Marshal.SizeOf(m);
+                if (!EnumDisplaySettings(name, CurrentSettings, ref m)) continue;
+                bool main = string.Equals(name, device, StringComparison.OrdinalIgnoreCase);
+                m.dmPositionX = main ? 0 : m.dmPositionX - dx;
+                m.dmPositionY = main ? 0 : m.dmPositionY - dy;
+                m.dmFields = FieldPosition;
+                int r = ChangeDisplaySettingsEx(name, ref m, IntPtr.Zero, UpdateRegistry | NoReset | (main ? SetPrimary : 0), IntPtr.Zero);
+                if (r != 0) return r;
+            }
+            return ChangeDisplaySettingsEx(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
         }
     }
 }
@@ -374,64 +302,128 @@ namespace ParsecHeadless {
     New-Object ParsecHeadless.Screen
 }
 
-# The Parsec virtual display and its mode, or $null when there is none.
+# The Parsec virtual display: its device, mode and whether it is the main display; $null when there is none.
 function Get-PhVirtualDisplay($Screen) {
     if (-not $Screen) { $Screen = Get-PhScreen }
     $device = $Screen.Find($script:PhMonitorId)
     if (-not $device) { return $null }
     $m = $Screen.GetMode($device)
     if (-not $m) { return $null }
-    [pscustomobject]@{ Device = $device; Width = $m[0]; Height = $m[1]; Hz = $m[2] }
+    [pscustomobject]@{ Device = $device; Width = $m[0]; Height = $m[1]; Hz = $m[2]; Primary = ("$($Screen.Primary())" -eq $device) }
 }
 
-# Sets the saved resolution on the virtual display, waiting up to TimeoutSeconds for it to appear (the app adds it a
-# moment after sign-in). Returns $true when the display has that resolution.
-function Invoke-PhApplyResolution($Screen, [int]$TimeoutSeconds = 120) {
-    $saved = Get-PhSavedResolution
-    if (-not $saved) { Write-Host 'No resolution is saved; nothing to set.'; return $false }
-    $mode = ConvertTo-PhDisplayMode $saved
+# Makes the Parsec virtual display the main display, waiting up to TimeoutSeconds for it to appear (the service adds it a
+# moment after it starts). Returns $true when it is the main display.
+function Set-PhVirtualDisplayPrimary($Screen, [int]$TimeoutSeconds = 20) {
     if (-not $Screen) { $Screen = Get-PhScreen }
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while (-not ($display = Get-PhVirtualDisplay $Screen) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
-    if (-not $display) { Write-Warning "There is no Parsec virtual display now; $saved is set when it appears at the next sign-in."; return $false }
-    if ((Format-PhDisplayMode $display) -eq $saved) { Write-Host "The virtual display already runs at $saved."; return $true }
-    $code = $Screen.SetMode($display.Device, $mode.Width, $mode.Height, $mode.Hz)
-    if ($code -ne 0) { Write-Warning "Windows did not set $saved on the virtual display (code $code)."; return $false }
-    Write-Host "Set the virtual display to $saved."
+    if (-not $display) {
+        Write-Warning 'There is no Parsec virtual display in this session, so it was not made the main display. Run this from the Hyper Launchpad Helper window, or make it the main display in Settings > Display.'
+        return $false
+    }
+    if ($display.Primary) { Write-Host 'The Parsec virtual display is the main display.'; return $true }
+    $code = $Screen.MakePrimary($display.Device)
+    if ($code -ne 0) { Write-Warning "Windows did not make the Parsec virtual display the main display (code $code)."; return $false }
+    Write-Host 'Made the Parsec virtual display the main display (Windows keeps it for the next boots).'
     $true
 }
 
-# Saves a new resolution and sets it now when the virtual display is there (the helper window runs this when the
-# resolution is changed while headless mode is on).
-function Update-PhResolution([string]$Resolution, $Screen) {
-    $text = Set-PhSavedResolution $Resolution
-    Write-Host "Saved the resolution $text."
-    Invoke-PhApplyResolution $Screen 0 | Out-Null
+# ---------- What older versions set up ----------
+
+# The Windows call PowerShell has no command for: deleting the LSA secret that held the auto sign-in password.
+# Returned as an object so the tests can hand in a fake one.
+function Get-PhNative {
+    if (-not ('ParsecHeadless.Native' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+namespace ParsecHeadless {
+    public class Native {
+        [StructLayout(LayoutKind.Sequential)]
+        struct LsaString { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct LsaAttributes { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+        [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref LsaAttributes attributes, uint access, out IntPtr policy);
+        [DllImport("advapi32.dll")] static extern uint LsaStorePrivateData(IntPtr policy, ref LsaString key, IntPtr data);
+        [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+        [DllImport("advapi32.dll")] static extern int LsaNtStatusToWinError(uint status);
+
+        const uint PolicyCreateSecret = 0x20;
+        const uint StatusObjectNameNotFound = 0xC0000034;
+
+        // Deletes an LSA private secret; one that is not there is fine.
+        public void DeleteSecret(string name) {
+            var attributes = new LsaAttributes();
+            attributes.Length = Marshal.SizeOf(typeof(LsaAttributes));
+            IntPtr policy;
+            uint status = LsaOpenPolicy(IntPtr.Zero, ref attributes, PolicyCreateSecret, out policy);
+            if (status != 0) throw new Win32Exception(LsaNtStatusToWinError(status));
+            var key = new LsaString();
+            key.Buffer = Marshal.StringToHGlobalUni(name);
+            key.Length = (ushort)(name.Length * 2);
+            key.MaximumLength = (ushort)(name.Length * 2 + 2);
+            try {
+                status = LsaStorePrivateData(policy, ref key, IntPtr.Zero);
+                if (status != 0 && status != StatusObjectNameNotFound) throw new Win32Exception(LsaNtStatusToWinError(status));
+            } finally {
+                Marshal.FreeHGlobal(key.Buffer);
+                LsaClose(policy);
+            }
+        }
+    }
+}
+'@
+    }
+    New-Object ParsecHeadless.Native
 }
 
-# Saves this script next to the app, where only administrators can change it, for the resolution task. Returns its path.
-function Save-PhScriptCopy([string]$InstallDir) {
-    if (-not $script:PhSelf) { throw 'The text of this script is not known, so it could not be saved for the resolution task.' }
-    $path = Join-Path $InstallDir 'Enable-ParsecHeadless.ps1'
-    [IO.File]::WriteAllText($path, $script:PhSelf, [Text.Encoding]::ASCII)
-    $path
+function Remove-PhWinlogonValues([string[]]$Names) {
+    $props = Get-ItemProperty -LiteralPath $script:PhWinlogonKey -ErrorAction Stop
+    foreach ($n in $Names) {
+        if ($null -ne $props.$n) { Remove-ItemProperty -LiteralPath $script:PhWinlogonKey -Name $n }
+    }
 }
 
-# "0.45.1", "v0.46" or "1" -> a [version]; $null when it is not a version.
-function ConvertTo-PhVersion([string]$Text) {
-    $t = "$Text".Trim().TrimStart('v', 'V')
-    if ($t -match '^\d+$') { $t += '.0' }
-    $v = $null
-    if ([version]::TryParse($t, [ref]$v)) { $v } else { $null }
+# Turns auto sign-in off and deletes its saved password (the LSA secret and any plain-text one).
+function Disable-PhAutoSignIn($Native) {
+    Set-ItemProperty -LiteralPath $script:PhWinlogonKey -Name 'AutoAdminLogon' -Value '0' -Type String
+    $Native.DeleteSecret('DefaultPassword')
+    Remove-PhWinlogonValues @('DefaultPassword')
 }
 
-# The version of the app in InstallDir (from the .version file written when it was installed), or $null.
-function Get-PhInstalledVersion([string]$InstallDir, $Dependency) {
-    if (-not $Dependency) { $Dependency = Get-PhDependency }
-    $marker = Join-Path $InstallDir '.version'
-    if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $Dependency.AppExe)) -or -not (Test-Path -LiteralPath $marker)) { return $null }
-    ConvertTo-PhVersion (Get-Content -LiteralPath $marker -Raw)
+# Sets "only allow Windows Hello sign-in" back to the Windows default (2).
+function Restore-PhPasswordLess {
+    if (-not (Test-Path -LiteralPath $script:PhPasswordLessKey)) { New-Item -Path $script:PhPasswordLessKey -Force | Out-Null }
+    New-ItemProperty -LiteralPath $script:PhPasswordLessKey -Name 'DevicePasswordLessBuildVersion' -Value 2 -PropertyType DWord -Force | Out-Null
 }
+
+# The tasks older versions registered that are still there.
+function Get-PhLegacyTasks { @($script:PhLegacyTasks | Where-Object { Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue }) }
+
+# Undoes what older versions set up (the headless task is the sign that they did): deletes their tasks, stops the
+# Parsec VDD app they kept running, turns auto sign-in off and allows Windows Hello-only sign-in again. Turns the
+# Hyper-V Video adapter back on in any case. Returns $true when there was something to undo.
+function Remove-PhLegacySetup($Native) {
+    $tasks = Get-PhLegacyTasks
+    $done = $false
+    if ($tasks.Count) {
+        foreach ($t in $tasks) { Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction Stop }
+        Write-Host "Deleted the old tasks: $($tasks -join ', ')."
+        Get-Process -Name 'ParsecVDisplay' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        if (-not $Native) { $Native = Get-PhNative }
+        Disable-PhAutoSignIn $Native
+        Restore-PhPasswordLess
+        Remove-Item -LiteralPath $script:PhLegacySettingsKey -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host 'Turned off the auto sign-in the old setup used, deleted its saved password and allowed Windows Hello-only sign-in again.'
+        $done = $true
+    }
+    if (Enable-PhHyperVVideo) { Write-Host 'Turned the Hyper-V Video adapter back on.'; $done = $true }
+    $done
+}
+
+# ---------- Parsec itself ----------
 
 # The organization (O=) of a certificate subject, without quotes; $null when it has none.
 function Get-PhSubjectOrganization([string]$Subject) {
@@ -440,85 +432,12 @@ function Get-PhSubjectOrganization([string]$Subject) {
     } else { $null }
 }
 
-# True when the file is validly signed by Parsec: the driver setup is signed by Parsec Cloud, Inc., the Parsec installer
-# by Unity Technologies SF (Unity owns Parsec).
+# True when the file is validly signed by Parsec: the Parsec installer is signed by Unity Technologies SF (Unity owns
+# Parsec), older Parsec files by Parsec Cloud, Inc.
 function Test-PhParsecSignature([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
     $s = Get-AuthenticodeSignature -LiteralPath $Path
     "$($s.Status)" -eq 'Valid' -and (Get-PhSubjectOrganization "$($s.SignerCertificate.Subject)") -in @('Parsec Cloud, Inc.', 'Unity Technologies SF')
-}
-
-# The newest release on GitHub, as a dependency like Get-PhDependency. Its SHA-256 is the one GitHub publishes for the
-# file, when it publishes one.
-function Get-PhLatestDependency {
-    $repo = 'https://github.com/nomi-san/parsec-vdd/releases/download/'
-    $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/nomi-san/parsec-vdd/releases/latest' -UseBasicParsing `
-        -Headers @{ 'User-Agent' = 'HyperLaunchpadHelper'; Accept = 'application/vnd.github+json' } -ErrorAction Stop
-    $asset = @($r.assets | Where-Object { "$($_.name)" -like '*portable*.zip' })[0]
-    if (-not $asset) { throw "The latest Parsec VDD release ($($r.tag_name)) has no portable zip." }
-    $url = "$($asset.browser_download_url)"
-    if (-not $url.StartsWith($repo, [StringComparison]::OrdinalIgnoreCase)) { throw "The latest release points somewhere unexpected: $url" }
-    $version = "$($r.tag_name)".Trim().TrimStart('v', 'V')
-    if (-not (ConvertTo-PhVersion $version)) { throw "The latest release has a tag that is not a version: '$($r.tag_name)'." }
-    $d = Get-PhDependency
-    $d.Version = $version
-    $d.Url = $url
-    $d.FileName = "$($asset.name)"
-    $d.Sha256 = if ("$($asset.digest)" -match '^sha256:([0-9a-fA-F]{64})$') { $Matches[1].ToUpperInvariant() } else { $null }
-    $d.DriverSetup = $null                                          # found in the zip after it is unpacked
-    $d
-}
-
-# The driver setup in InstallDir: the one the dependency names, or else the newest parsec-vdd-*.exe there.
-function Find-PhDriverSetup([string]$InstallDir, $Dependency) {
-    if ($Dependency.DriverSetup) { return (Join-Path $InstallDir $Dependency.DriverSetup) }
-    $found = @(Get-ChildItem -LiteralPath $InstallDir -Filter 'parsec-vdd-*.exe' -File -ErrorAction SilentlyContinue |
-        Sort-Object { ConvertTo-PhVersion ($_.BaseName -replace '^parsec-vdd-', '') } -Descending)
-    if ($found.Count) { $found[0].FullName } else { Join-Path $InstallDir 'parsec-vdd-*.exe' }
-}
-
-# Installs the app into InstallDir unless the same or a newer version is there, and the driver if it is missing.
-# Returns the path of the app.
-function Install-PhParsecVdd([string]$InstallDir, $Dependency) {
-    if (-not $Dependency) { $Dependency = Get-PhDependency }
-    $exe = Join-Path $InstallDir $Dependency.AppExe
-    $installed = Get-PhInstalledVersion $InstallDir $Dependency
-    $wanted = ConvertTo-PhVersion $Dependency.Version
-    if ($installed -and $wanted -and $installed -ge $wanted) {
-        Write-Host "$($Dependency.Name) $installed is already in $InstallDir."
-    } else {
-        $work = Join-Path ([IO.Path]::GetTempPath()) ("parsec-vdd-" + [guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $work -Force | Out-Null
-        try {
-            $zip = Join-Path $work $Dependency.FileName
-            Write-Host "Downloading $($Dependency.Name) $($Dependency.Version)..."
-            Invoke-WebRequest -Uri $Dependency.Url -OutFile $zip -UseBasicParsing -ErrorAction Stop
-            if ($Dependency.Sha256) {
-                if (-not (Test-PhSha256 $zip $Dependency.Sha256)) { throw "The download of $($Dependency.Url) does not match its expected SHA-256; nothing was installed." }
-            } else {
-                Write-Warning "GitHub publishes no SHA-256 for $($Dependency.FileName); it was only checked by downloading it over HTTPS from GitHub."
-            }
-            Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($Dependency.AppExe)) -ErrorAction SilentlyContinue | Stop-Process -Force
-            New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-            Expand-Archive -LiteralPath $zip -DestinationPath $InstallDir -Force
-            Set-Content -LiteralPath (Join-Path $InstallDir '.version') -Value $Dependency.Version
-            Write-Host "Installed $($Dependency.Name) $($Dependency.Version) to $InstallDir."
-        } finally {
-            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-    if (Test-PhDriverInstalled) {
-        Write-Host 'The Parsec Virtual Display driver is installed.'
-    } else {
-        $setup = Find-PhDriverSetup $InstallDir $Dependency
-        if (-not (Test-Path -LiteralPath $setup)) { throw "The driver setup $setup is missing. Run this again without -SkipInstall." }
-        if (-not (Test-PhParsecSignature $setup)) { throw "The driver setup $setup is not validly signed by Parsec; it was not run." }
-        Write-Host 'Installing the Parsec Virtual Display driver...'
-        $p = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
-        if ($p.ExitCode -ne 0) { throw "The driver setup failed (exit code $($p.ExitCode))." }
-        if (-not (Test-PhDriverInstalled)) { throw 'The driver setup finished, but the Parsec Virtual Display adapter was not found.' }
-    }
-    $exe
 }
 
 # Parsec itself (the client and host app), from its official download.
@@ -554,227 +473,61 @@ function Install-PhParsecClient($Client) {
     }
 }
 
-# What is set up: the app and driver, Parsec, and whether headless mode (the task and auto sign-in) is on.
-function Get-PhStatus([string]$InstallDir, [string]$TaskName) {
-    if (-not $InstallDir) { $InstallDir = Join-Path $env:ProgramFiles 'ParsecVDisplay' }
-    if (-not $TaskName) { $TaskName = 'Parsec VDD (headless)' }
-    $wl = Get-ItemProperty -LiteralPath $script:PhWinlogonKey -ErrorAction SilentlyContinue
-    $task = [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
-    $auto = "$($wl.AutoAdminLogon)" -eq '1'
+# ---------- Status ----------
+
+# What is set up: Parsec, ParsecVDA - Always Connected and its service, the driver, the virtual display and Hyper-V Video.
+function Get-PhStatus {
+    $install = Get-PhInstall
     [pscustomobject]@{
-        VddVersion = Get-PhInstalledVersion $InstallDir
-        Driver     = [bool](Test-PhDriverInstalled)
-        Parsec     = Get-PhParsecClientPath
-        Task       = $task
-        AutoSignIn = $auto
-        User       = if ($auto -and $wl.DefaultUserName) { "$($wl.DefaultDomainName)\$($wl.DefaultUserName)".TrimStart('\') } else { $null }
-        Headless   = $task -and $auto
+        Parsec      = Get-PhParsecClientPath
+        Version     = if ($install) { $install.Version } else { $null }
+        Service     = Get-PhServiceState
+        Driver      = [bool](Test-PhDriverInstalled)
+        Display     = $(try { Get-PhVirtualDisplay } catch { $null })
         HyperVVideo = Get-PhHyperVVideoState (Get-PhHyperVVideo)
-        Display    = $(try { $d = Get-PhVirtualDisplay; if ($d) { Format-PhDisplayMode $d } } catch { $null })
-        Resolution = Get-PhSavedResolution
+        Legacy      = (Get-PhLegacyTasks).Count -gt 0
     }
 }
 
-# The status lines the Hyper Launchpad Helper window shows.
+# The status lines the Hyper Launchpad Helper window shows. VirtualDisplay starts with "On" exactly when the service runs.
 function Format-PhStatus($Status) {
-    $vdd = if ($Status.VddVersion) { "Version $($Status.VddVersion) installed" } else { 'App not installed' }
-    $vdd += if ($Status.Driver) { ', driver ready' } else { ', no driver' }
     $parsec = if ($Status.Parsec) { 'Installed' } else { 'Not installed' }
-    $who = if ($Status.User) { $Status.User } else { 'the saved user' }
-    $headless = if ($Status.Headless) { "On: signs in $who and keeps the app running" }
-        elseif ($Status.AutoSignIn) { 'Off (auto sign-in is on, but the task is missing)' }
-        elseif ($Status.Task) { 'Off (the task is there, but auto sign-in is off)' }
+    $name = 'ParsecVDA - Always Connected'
+    $service = if ($Status.Service -eq 'Running') { (('On:', $name, $Status.Version, 'is running') | Where-Object { "$_" }) -join ' ' }
+        elseif ($Status.Service) { "Off: $name is installed, but its service is $("$($Status.Service)".ToLowerInvariant())" }
+        elseif ($Status.Version) { "Off: $name is installed, but its service is missing" }
         else { 'Off' }
-    $display = if ($Status.Display) { "Virtual display $($Status.Display)" } else { 'No virtual display' }
-    $display += switch ("$($Status.HyperVVideo)") {
-        'On' { ', Hyper-V Video on' }
-        'Off' { ', Hyper-V Video off' }
-        default { '' }
-    }
-    [pscustomobject]@{ Vdd = $vdd; Parsec = $parsec; Headless = $headless; Display = $display }
-}
-# 0 lets a password sign in (and auto sign-in) work; 2 is the Windows default with "only allow Windows Hello sign-in".
-function Set-PhPasswordLess([ValidateSet(0, 2)][int]$Value) {
-    if (-not (Test-Path -LiteralPath $script:PhPasswordLessKey)) { New-Item -Path $script:PhPasswordLessKey -Force | Out-Null }
-    New-ItemProperty -LiteralPath $script:PhPasswordLessKey -Name 'DevicePasswordLessBuildVersion' -Value $Value -PropertyType DWord -Force | Out-Null
+    if ($Status.Legacy) { $service += ' (the old auto sign-in setup is still there)' }
+    $d = $Status.Display
+    $display = if ($d) { 'Virtual display {0}x{1}@{2}{3}' -f $d.Width, $d.Height, $d.Hz, $(if ($d.Primary) { ' (main)' } else { ' (not the main display)' }) }
+        elseif ($Status.Driver) { 'No virtual display, driver ready' } else { 'No virtual display, no driver' }
+    $display += switch ("$($Status.HyperVVideo)") { 'On' { ', Hyper-V Video on' } 'Off' { ', Hyper-V Video off' } default { '' } }
+    [pscustomobject]@{ Parsec = $parsec; VirtualDisplay = $service; Display = $display }
 }
 
-function Remove-PhWinlogonValues([string[]]$Names) {
-    $props = Get-ItemProperty -LiteralPath $script:PhWinlogonKey -ErrorAction Stop
-    foreach ($n in $Names) {
-        if ($null -ne $props.$n) { Remove-ItemProperty -LiteralPath $script:PhWinlogonKey -Name $n }
-    }
-}
-
-function Enable-PhAutoSignIn($Account, [string]$Password, $Native) {
-    $Native.StoreSecret('DefaultPassword', $Password)
-    Set-ItemProperty -LiteralPath $script:PhWinlogonKey -Name 'DefaultUserName' -Value $Account.User -Type String
-    Set-ItemProperty -LiteralPath $script:PhWinlogonKey -Name 'DefaultDomainName' -Value $Account.Domain -Type String
-    Set-ItemProperty -LiteralPath $script:PhWinlogonKey -Name 'AutoAdminLogon' -Value '1' -Type String
-    # a plain-text DefaultPassword would win over the secret, and AutoLogonCount would turn auto sign-in off again
-    Remove-PhWinlogonValues @('DefaultPassword', 'AutoLogonCount')
-}
-
-function Disable-PhAutoSignIn($Native) {
-    Set-ItemProperty -LiteralPath $script:PhWinlogonKey -Name 'AutoAdminLogon' -Value '0' -Type String
-    $Native.StoreSecret('DefaultPassword', $null)
-    Remove-PhWinlogonValues @('DefaultPassword')
-}
-
-function Invoke-PhReg([string[]]$Arguments) {
-    & (Join-Path $env:SystemRoot 'System32\reg.exe') @Arguments 2>&1 | Out-Null
-    $LASTEXITCODE
-}
-
-function Get-PhProfilePath([string]$Sid) {
-    $p = Get-ItemProperty -LiteralPath (Join-Path $script:PhProfileListKey $Sid) -ErrorAction SilentlyContinue
-    if ($p) { [Environment]::ExpandEnvironmentVariables("$($p.ProfileImagePath)") }
-}
-
-# Turns on the app's "Fallback display" (add a virtual display when no monitor is found) and "Keep screen on" for the
-# account, in its own registry hive (loaded for the moment when the account is not signed in).
-function Set-PhAppSettings([string]$Sid, $Dependency) {
-    if (-not $Dependency) { $Dependency = Get-PhDependency }
-    $root = Join-Path $script:PhUsersRoot $Sid
-    $loaded = Test-Path -LiteralPath $root
-    if (-not $loaded) {
-        $profilePath = Get-PhProfilePath $Sid
-        $hive = if ($profilePath) { Join-Path $profilePath 'NTUSER.DAT' }
-        if (-not $hive -or -not (Test-Path -LiteralPath $hive)) {
-            Write-Warning 'The account has not signed in on this computer yet, so the app options were not set. Run this again after it has.'
-            return $false
-        }
-        if ((Invoke-PhReg @('load', 'HKU\ParsecHeadless', $hive)) -ne 0) {
-            Write-Warning "Could not open $hive, so the app options were not set."
-            return $false
-        }
-        $root = Join-Path $script:PhUsersRoot 'ParsecHeadless'
-    }
-    try {
-        $key = Join-Path $root $Dependency.SettingsKey
-        if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
-        foreach ($n in 'FallbackDisplay', 'KeepScreenOn') {
-            New-ItemProperty -LiteralPath $key -Name $n -Value 1 -PropertyType DWord -Force | Out-Null
-        }
-    } finally {
-        if (-not $loaded) {
-            [GC]::Collect(); [GC]::WaitForPendingFinalizers()          # let go of the hive before it is unloaded
-            if ((Invoke-PhReg @('unload', 'HKU\ParsecHeadless')) -ne 0) { Write-Warning 'Could not unload the user hive HKU\ParsecHeadless; it goes away at the next restart.' }
-        }
-    }
-    $true
-}
-
-# The task: at the user's sign-in, start the app in the tray; check every minute and start it again when it is not
-# running (a second copy is never started while one runs).
-function Register-PhParsecTask([string]$TaskName, [string]$AppExe, [string]$UserName) {
-    $action = New-ScheduledTaskAction -Execute $AppExe -Argument '-silent' -WorkingDirectory (Split-Path -Parent $AppExe)
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $UserName
-    $trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)).Repetition
-    $principal = New-ScheduledTaskPrincipal -UserId $UserName -LogonType Interactive -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
-        -Description 'Keeps the Parsec VDD app (virtual displays for Parsec) running for the auto sign-in user.' -Force | Out-Null
-}
-
-# The resolution task: at the user's sign-in, run the saved copy of this script with -ApplyResolution in a hidden
-# window. It waits for the virtual display and sets the saved resolution on it.
-function Register-PhResolutionTask([string]$TaskName, [string]$ScriptPath, [string]$UserName) {
-    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -ApplyResolution"
-    $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory (Split-Path -Parent $ScriptPath)
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $UserName
-    $principal = New-ScheduledTaskPrincipal -UserId $UserName -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
-        -Description 'Sets the saved resolution on the Parsec virtual display at sign-in.' -Force | Out-Null
-}
-
-function Unregister-PhParsecTask([string]$TaskName) {
-    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        return $true
-    }
-    $false
-}
+# ---------- Main ----------
 
 function Invoke-PhMain {
     param(
-        [pscredential]$Credential,
-        [string]$InstallDir = (Join-Path $env:ProgramFiles 'ParsecVDisplay'),
-        [ValidateNotNullOrEmpty()][string]$TaskName = 'Parsec VDD (headless)',
         [switch]$Remove,
-        [switch]$SkipInstall,
-        [switch]$SkipCredentialCheck,
-        [switch]$KeepHyperVVideo,
-        [string]$Resolution,
-        [switch]$ApplyResolution,
-        [ValidateNotNullOrEmpty()][string]$ResolutionTaskName = 'Parsec VDD (resolution)',
+        $Dependency,
         $Native,
         $Screen
     )
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'                  # Invoke-WebRequest is much slower with its progress bar
-    if ($ApplyResolution) {                                   # the resolution task: runs as the user, needs no admin rights
-        Invoke-PhApplyResolution $Screen | Out-Null
-        return
-    }
     if (-not (Test-PhAdmin)) { throw 'Run this from an elevated PowerShell (Run as administrator).' }
-    if ($Resolution) { ConvertTo-PhDisplayMode $Resolution | Out-Null }      # a wrong resolution stops before any change
-    if (-not $Native) { $Native = Get-PhNative }
 
     if ($Remove) {
-        if (Unregister-PhParsecTask $TaskName) { Write-Host "Deleted the task '$TaskName'." }
-        if (Unregister-PhParsecTask $ResolutionTaskName) { Write-Host "Deleted the task '$ResolutionTaskName'." }
-        Disable-PhAutoSignIn $Native
-        Set-PhPasswordLess 2
-        Write-Host 'Auto sign-in is off and Windows Hello-only sign-in is allowed again. The app and the driver are still installed.'
-        if ((Set-PhHyperVVideo $true) -eq 'On') { Write-Host 'The Hyper-V Video adapter is on again.' }
+        if (Uninstall-PhAlwaysConnected) { Write-Host 'Uninstalled ParsecVDA - Always Connected. The Parsec Virtual Display driver is still installed.' }
+        else { Write-Host 'ParsecVDA - Always Connected is not installed.' }
         return
     }
 
-    if (-not $Credential) {
-        $Credential = Get-Credential -UserName ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -Message 'The account to sign in automatically'
-        if (-not $Credential) { throw 'No account was given.' }
-    }
-    $account = Split-PhUserName $Credential.UserName
-    $resolved = Resolve-PhAccount $account.Domain $account.User
-    $password = $Credential.GetNetworkCredential().Password
-    if (-not $SkipCredentialCheck) {
-        $checkDomain = if ($account.Domain -eq 'MicrosoftAccount') { $null } else { $account.Domain }
-        if (-not $Native.ValidateLogon($account.User, $checkDomain, $password)) {
-            throw "Windows did not accept the password for '$($Credential.UserName)'. Nothing was changed. (Use -SkipCredentialCheck to save it anyway.)"
-        }
-    }
-
-    $exe = if ($SkipInstall) { Join-Path $InstallDir (Get-PhDependency).AppExe } else { Install-PhParsecVdd $InstallDir }
-    if (-not (Test-Path -LiteralPath $exe)) { throw "The app was not found at $exe." }
-
-    Set-PhPasswordLess 0
-    Write-Host 'Password sign-in is allowed.'
-    Enable-PhAutoSignIn $account $password $Native
-    Write-Host "Auto sign-in is on for $($account.Domain)\$($account.User)."
-    if (Set-PhAppSettings $resolved.Sid) { Write-Host "Turned on the app's Fallback display and Keep screen on for $($resolved.Name)." }
-    Register-PhParsecTask $TaskName $exe $resolved.Name
-    Write-Host "Registered the task '$TaskName': it starts the app at sign-in and restarts it within a minute."
-    try { Start-ScheduledTask -TaskName $TaskName } catch { Write-Warning "The task was not started now ($($_.Exception.Message)); it starts at the next sign-in." }
-
-    if ($Resolution) { Write-Host "Saved the resolution $(Set-PhSavedResolution $Resolution)." }
-    $copy = Save-PhScriptCopy (Split-Path -Parent $exe)
-    Register-PhResolutionTask $ResolutionTaskName $copy $resolved.Name
-    $saved = Get-PhSavedResolution
-    Write-Host "Registered the task '$ResolutionTaskName': it sets $(if ($saved) { $saved } else { 'the saved resolution' }) on the virtual display at sign-in."
-
-    if ($KeepHyperVVideo) {
-        if ((Get-PhHyperVVideoState (Get-PhHyperVVideo)) -eq 'On') { Write-Warning 'The Hyper-V Video adapter stays on, so the app adds no virtual display by itself.' }
-    } elseif ((Set-PhHyperVVideo $false) -eq 'Off') {
-        Write-Host 'Turned off the Hyper-V Video adapter: the Parsec virtual display is the only monitor now. Remote Desktop and Enhanced Session still work; the basic Hyper-V console stays black.'
-    }
-    if ($saved) {
-        try { Start-ScheduledTask -TaskName $ResolutionTaskName } catch { Write-Warning "The resolution task was not started now ($($_.Exception.Message)); it runs at the next sign-in." }
-    }
+    Remove-PhLegacySetup $Native | Out-Null
+    Install-PhAlwaysConnected $Dependency | Out-Null
+    Start-PhService
+    Set-PhVirtualDisplayPrimary $Screen | Out-Null
 }
 
 if ($MyInvocation.InvocationName -ne '.') { Invoke-PhMain @PSBoundParameters }

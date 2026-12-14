@@ -1,52 +1,45 @@
 BeforeAll {
     . (Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1')
 
-    # A fake of the native helper: records the secrets it is given and answers ValidateLogon with $Valid.
-    function New-FakeNative([bool]$Valid = $true) {
-        $n = [pscustomobject]@{ Secrets = @{}; Valid = $Valid; Checked = $null }
-        Add-Member -InputObject $n -MemberType ScriptMethod -Name StoreSecret -Value { param($k, $v) $this.Secrets[$k] = $v }
-        Add-Member -InputObject $n -MemberType ScriptMethod -Name ValidateLogon -Value { param($u, $d, $p) $this.Checked = @($u, $d, $p); $this.Valid }
+    # A fake of the native helper: records the secrets it deletes.
+    function New-FakeNative {
+        $n = [pscustomobject]@{ Deleted = @() }
+        Add-Member -InputObject $n -MemberType ScriptMethod -Name DeleteSecret -Value { param($k) $this.Deleted += $k }
         $n
     }
 
-    function New-Cred([string]$User, [string]$Password = 'pw') {
-        New-Object pscredential($User, (ConvertTo-SecureString $Password -AsPlainText -Force))
-    }
-
-    # A zip like the release: the app and the driver setup. Returns a dependency that points at it.
-    function New-FakeRelease([string]$Dir) {
-        $content = Join-Path $Dir 'content'
-        New-Item -ItemType Directory -Path $content -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $content 'ParsecVDisplay.exe') -Value 'app'
-        Set-Content -LiteralPath (Join-Path $content 'parsec-vdd-0.45.0.0.exe') -Value 'driver'
-        $zip = Join-Path $Dir 'release.zip'
-        Compress-Archive -Path (Join-Path $content '*') -DestinationPath $zip -Force
-        $d = Get-PhDependency
-        $d.Url = 'https://example.invalid/release.zip'
-        $d.Sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
-        $script:releaseZip = $zip
-        $d
+    # A fake screen. The virtual display appears after $After lookups; MakePrimary records its calls and returns $Code.
+    function New-FakeScreen([int]$After = 0, $Mode = @(1920, 1080, 60), [string]$Primary = '\\.\DISPLAY1', [int]$Code = 0) {
+        $f = [pscustomobject]@{ Calls = 0; After = $After; Mode = $Mode; PrimaryName = $Primary; Code = $Code; Made = @(); Asked = $null }
+        Add-Member -InputObject $f -MemberType ScriptMethod -Name Find -Value { param($id) $this.Asked = $id; $this.Calls++; if ($this.Calls -gt $this.After) { '\\.\DISPLAY2' } }
+        Add-Member -InputObject $f -MemberType ScriptMethod -Name GetMode -Value { param($d) $this.Mode }
+        Add-Member -InputObject $f -MemberType ScriptMethod -Name Primary -Value { $this.PrimaryName }
+        Add-Member -InputObject $f -MemberType ScriptMethod -Name MakePrimary -Value { param($d) $this.Made += $d; $this.Code }
+        $f
     }
 
     function Get-RegValue([string]$Key, [string]$Name) { (Get-ItemProperty -LiteralPath $Key -ErrorAction SilentlyContinue).$Name }
+
+    # An uninstall registry entry like the one the installer writes
+    function New-InstallEntry([string]$Key, [string]$Version = '1.4.1', [string]$Dir = 'C:\Program Files\ParsecVDA - Always Connected', [string]$Uninstaller) {
+        if (-not $PSBoundParameters.ContainsKey('Uninstaller')) { $Uninstaller = "`"$Dir\unins000.exe`"" }
+        $k = New-Item -Path $Key -Force
+        if ($Version) { New-ItemProperty -LiteralPath $Key -Name DisplayVersion -Value $Version | Out-Null }
+        if ($Dir) { New-ItemProperty -LiteralPath $Key -Name InstallLocation -Value "$Dir\" | Out-Null }
+        if ($Uninstaller) { New-ItemProperty -LiteralPath $Key -Name UninstallString -Value $Uninstaller | Out-Null }
+    }
 }
 
 Describe 'Get-PhDependency' {
     BeforeAll { $d = Get-PhDependency }
-    It 'pins the version and its download' {
-        $d.Version | Should -Be '0.45.1'
-        $d.Url | Should -BeLike "https://github.com/nomi-san/parsec-vdd/releases/download/v$($d.Version)/*"
+    It 'pins the version and its download from the project releases' {
+        $d.Version | Should -Be '1.4.1'
+        $d.Url | Should -BeLike "https://github.com/timminator/ParsecVDA-Always-Connected/releases/download/v$($d.Version)/*"
     }
-    It 'downloads the file it names' { $d.Url | Should -BeLike "*/$($d.FileName)" }
+    It 'downloads the installer for 64-bit Windows' { $d.Url | Should -BeLike '*-setup-x64.exe' }
+    It 'saves it under a name without spaces' { $d.FileName | Should -Match '^[A-Za-z0-9.-]+\.exe$' }
     It 'has a 64-digit hex SHA-256' { $d.Sha256 | Should -Match '^[0-9A-F]{64}$' }
-    It 'names the app and the driver setup inside the zip' {
-        $d.AppExe | Should -Be 'ParsecVDisplay.exe'
-        $d.DriverSetup | Should -Match '^parsec-vdd-[\d.]+\.exe$'
-    }
-    It 'uses the driver hardware id and the app settings key' {
-        $d.HardwareId | Should -Be 'Root\Parsec\VDA'
-        $d.SettingsKey | Should -Be 'SOFTWARE\ParsecVDisplay'
-    }
+    It 'is called by its name' { $d.Name | Should -Be 'ParsecVDA - Always Connected' }
     It 'returns a new object each time, so changing one does not change the pin' {
         $a = Get-PhDependency; $a.Sha256 = 'x'
         (Get-PhDependency).Sha256 | Should -Not -Be 'x'
@@ -92,96 +85,6 @@ Describe 'Test-PhAdmin' {
     It 'does not throw' { { Test-PhAdmin } | Should -Not -Throw }
 }
 
-Describe 'Get-PhNative' {
-    BeforeAll { $n = Get-PhNative }
-    It 'compiles the helper type' { 'ParsecHeadless.Native' -as [type] | Should -Not -BeNullOrEmpty }
-    It 'returns an object with StoreSecret and ValidateLogon' {
-        $n.GetType().FullName | Should -Be 'ParsecHeadless.Native'
-        ($n | Get-Member -Name StoreSecret, ValidateLogon).Count | Should -Be 2
-    }
-    It 'reuses the type when called again' { (Get-PhNative).GetType() | Should -Be $n.GetType() }
-    It 'refuses a wrong password' { $n.ValidateLogon('no-such-user-' + [guid]::NewGuid().ToString('N').Substring(0, 8), '.', 'x') | Should -BeFalse }
-    It 'refuses an unknown domain' { $n.ValidateLogon('someone', 'NO-SUCH-DOMAIN-XYZ', 'x') | Should -BeFalse }
-    It 'stores and deletes a secret as administrator, and is refused otherwise' {
-        $name = 'ParsecHeadlessTest'
-        if (Test-PhAdmin) {
-            { $n.StoreSecret($name, 'secret'); $n.StoreSecret($name, $null) } | Should -Not -Throw
-        } else {
-            { $n.StoreSecret($name, 'secret') } | Should -Throw
-        }
-    }
-    It 'deleting a secret that is not there is not an error (as administrator)' {
-        if (Test-PhAdmin) { { $n.StoreSecret('ParsecHeadlessMissing' + [guid]::NewGuid().ToString('N'), $null) } | Should -Not -Throw }
-        else { { $n.StoreSecret('ParsecHeadlessMissing', $null) } | Should -Throw }
-    }
-}
-
-Describe 'Split-PhUserName' {
-    It 'makes a bare name an account of this computer' {
-        $a = Split-PhUserName 'alice' 'PC1'
-        $a.Domain | Should -Be 'PC1'; $a.User | Should -Be 'alice'
-    }
-    It 'reads .\user as this computer' { (Split-PhUserName '.\me' 'PC1').Domain | Should -Be 'PC1' }
-    It 'keeps DOMAIN\user' {
-        $a = Split-PhUserName 'CORP\me' 'PC1'
-        $a.Domain | Should -Be 'CORP'; $a.User | Should -Be 'me'
-    }
-    It 'makes an e-mail a Microsoft account' {
-        $a = Split-PhUserName 'me@outlook.com' 'PC1'
-        $a.Domain | Should -Be 'MicrosoftAccount'; $a.User | Should -Be 'me@outlook.com'
-    }
-    It 'trims spaces' { (Split-PhUserName '  me  ' 'PC1').User | Should -Be 'me' }
-    It 'uses this computer name by default' { (Split-PhUserName 'me').Domain | Should -Be $env:COMPUTERNAME }
-    It 'refuses an empty name' {
-        { Split-PhUserName '' } | Should -Throw '*user name is needed*'
-        { Split-PhUserName '   ' } | Should -Throw '*user name is needed*'
-        { Split-PhUserName $null } | Should -Throw '*user name is needed*'
-    }
-    It 'refuses a missing domain or user part' {
-        { Split-PhUserName '\me' } | Should -Throw '*not a valid user name*'
-        { Split-PhUserName 'CORP\' } | Should -Throw '*not a valid user name*'
-    }
-    It 'refuses more than one backslash' { { Split-PhUserName 'a\b\c' } | Should -Throw '*not a valid user name*' }
-    It 'refuses characters a Windows user name cannot have' {
-        foreach ($bad in 'me*', 'a:b', 'x|y', 'q?', 'a"b', 'a/b', 'a<b') { { Split-PhUserName $bad 'PC' } | Should -Throw '*cannot have*' }
-    }
-    It 'property: DOMAIN\user always splits back into the same parts' {
-        $rng = New-Object Random 7
-        $chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_. '
-        function RandName { -join (1..($rng.Next(1, 16)) | ForEach-Object { $chars[$rng.Next($chars.Length)] }) }
-        for ($i = 0; $i -lt 200; $i++) {
-            $d = (RandName).Trim('. ') + 'D'; $u = 'U' + (RandName).Trim()
-            $a = Split-PhUserName "$d\$u" 'PC'
-            "$($a.Domain)\$($a.User)" | Should -Be "$d\$u"
-            (Split-PhUserName $u 'PC').Domain | Should -Be 'PC'
-        }
-    }
-}
-
-Describe 'Resolve-PhAccount' {
-    It 'finds the current user' {
-        $me = [Security.Principal.WindowsIdentity]::GetCurrent()
-        $domain, $user = $me.Name.Split('\', 2)
-        $r = Resolve-PhAccount $domain $user
-        $r.Sid | Should -Be $me.User.Value
-        $r.Name | Should -Be $me.Name
-    }
-    It 'finds a well-known account by its local name' {
-        $admins = (New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')).Translate([Security.Principal.NTAccount]).Value
-        $d, $u = $admins.Split('\', 2)
-        (Resolve-PhAccount $d $u).Sid | Should -Be 'S-1-5-32-544'
-    }
-    It 'returns a SID string and a DOMAIN\name' {
-        $domain, $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name.Split('\', 2)
-        $r = Resolve-PhAccount $domain $user
-        $r.Sid | Should -Match '^S-1-'
-        $r.Name | Should -Match '\\'
-    }
-    It 'refuses an unknown user' { { Resolve-PhAccount $env:COMPUTERNAME ('nobody-' + [guid]::NewGuid().ToString('N').Substring(0, 10)) } | Should -Throw '*was not found*' }
-    It 'refuses an unknown domain' { { Resolve-PhAccount 'NO-SUCH-DOMAIN-XYZ' 'me' } | Should -Throw '*was not found*' }
-    It 'refuses an empty user' { { Resolve-PhAccount $env:COMPUTERNAME '' } | Should -Throw }
-}
-
 Describe 'Test-PhDriverInstalled' {
     It 'is true when a device has the Parsec hardware id' {
         Mock Get-PnpDevice { [pscustomobject]@{ HardwareID = @('Root\Parsec\VDA', 'x'); FriendlyName = 'Display' } }
@@ -208,6 +111,292 @@ Describe 'Test-PhDriverInstalled' {
         Mock Get-PnpDevice { 1..3 | ForEach-Object { [pscustomobject]@{ HardwareID = @('Root\Parsec\VDA'); FriendlyName = '' } } }
         $r = @(Test-PhDriverInstalled)
         $r.Count | Should -Be 1; $r[0] | Should -BeOfType [bool]
+    }
+}
+
+Describe 'Get-PhInstall' {
+    BeforeEach {
+        $root = "TestRegistry:\$([guid]::NewGuid().ToString('N'))"
+        $script:PhUninstallKeys = @("$root\Wow\Entry", "$root\Native\Entry")
+    }
+    It 'reads the version, folder and uninstaller the installer registered' {
+        New-InstallEntry $script:PhUninstallKeys[0]
+        $i = Get-PhInstall
+        $i.Version | Should -Be ([version]'1.4.1')
+        $i.Dir | Should -Be 'C:\Program Files\ParsecVDA - Always Connected'
+        $i.Uninstaller | Should -Be 'C:\Program Files\ParsecVDA - Always Connected\unins000.exe'
+    }
+    It 'finds it in the 64-bit view too' {
+        New-InstallEntry $script:PhUninstallKeys[1] -Version '2.0'
+        (Get-PhInstall).Version | Should -Be ([version]'2.0')
+    }
+    It 'prefers the first view when both have it' {
+        New-InstallEntry $script:PhUninstallKeys[0] -Version '1.4.1'
+        New-InstallEntry $script:PhUninstallKeys[1] -Version '9.9'
+        (Get-PhInstall).Version | Should -Be ([version]'1.4.1')
+    }
+    It 'takes the folder from the uninstaller when no folder is registered' {
+        New-InstallEntry $script:PhUninstallKeys[0] -Dir '' -Uninstaller '"D:\Apps\AC\unins000.exe"'
+        (Get-PhInstall).Dir | Should -Be 'D:\Apps\AC'
+    }
+    It 'has no version for a version it cannot read' {
+        New-InstallEntry $script:PhUninstallKeys[0] -Version 'beta'
+        $i = Get-PhInstall
+        $i | Should -Not -BeNullOrEmpty
+        $i.Version | Should -BeNullOrEmpty
+    }
+    It 'returns nothing when it is not installed' { Get-PhInstall | Should -BeNullOrEmpty }
+}
+
+Describe 'Get-PhServiceState and Wait-PhServiceState' {
+    It 'reads the state of the service' {
+        Mock Get-Service { [pscustomobject]@{ Status = 'Running' } } -ParameterFilter { $Name -eq 'ParsecVDAAC' }
+        Get-PhServiceState | Should -Be 'Running'
+    }
+    It 'returns nothing without the service' {
+        Mock Get-Service { }
+        Get-PhServiceState | Should -BeNullOrEmpty
+    }
+    It 'returns nothing for a real service that does not exist' {
+        $script:PhServiceName = 'NoSuchService' + [guid]::NewGuid().ToString('N')
+        try { Get-PhServiceState | Should -BeNullOrEmpty } finally { $script:PhServiceName = 'ParsecVDAAC' }
+    }
+    Context 'waiting' {
+        BeforeEach {
+            $script:clock = [datetime]'2026-01-01'
+            Mock Get-Date { $script:clock }
+            Mock Start-Sleep { $script:clock = $script:clock.AddSeconds($Seconds) }
+        }
+        It 'returns at once when the service is already in that state' {
+            Mock Get-PhServiceState { 'Running' }
+            Wait-PhServiceState 'Running' 30 | Should -BeTrue
+            Should -Invoke Start-Sleep -Times 0
+        }
+        It 'waits until the service runs' {
+            $script:n = 0
+            Mock Get-PhServiceState { $script:n++; if ($script:n -gt 3) { 'Running' } else { 'StartPending' } }
+            Wait-PhServiceState 'Running' 30 | Should -BeTrue
+            Should -Invoke Start-Sleep -Times 3 -Exactly
+        }
+        It 'waits until the service is gone' {
+            $script:n = 0
+            Mock Get-PhServiceState { $script:n++; if ($script:n -le 2) { 'Stopped' } }
+            Wait-PhServiceState $null 30 | Should -BeTrue
+        }
+        It 'gives up after the time limit' {
+            Mock Get-PhServiceState { 'Stopped' }
+            Wait-PhServiceState 'Running' 5 | Should -BeFalse
+            Should -Invoke Start-Sleep -Times 5 -Exactly
+        }
+        It 'property: true exactly when the state is reached within the limit' {
+            $rng = New-Object Random 13
+            for ($i = 0; $i -lt 60; $i++) {
+                $script:n = 0; $script:at = $rng.Next(0, 12); $limit = $rng.Next(0, 10)
+                Mock Get-PhServiceState { $script:n++; if ($script:n -gt $script:at) { 'Running' } else { 'Stopped' } }
+                Wait-PhServiceState 'Running' $limit | Should -Be ($script:at -le $limit)
+            }
+        }
+    }
+}
+
+Describe 'Get-PhInstallerArguments' {
+    It 'installs silently, without messages or a restart' {
+        $a = Get-PhInstallerArguments $false
+        $a | Should -Contain '/VERYSILENT'; $a | Should -Contain '/SUPPRESSMSGBOXES'; $a | Should -Contain '/NORESTART'
+    }
+    It 'installs the driver when it is missing' { Get-PhInstallerArguments $false | Should -Not -Contain '/MERGETASKS="!install_vdd"' }
+    It 'skips the driver step when the driver is there' { Get-PhInstallerArguments $true | Should -Contain '/MERGETASKS="!install_vdd"' }
+    It 'has three arguments without the driver step and four with it' {
+        @(Get-PhInstallerArguments $false).Count | Should -Be 3
+        @(Get-PhInstallerArguments $true).Count | Should -Be 4
+    }
+    It 'starts every argument with a slash' { Get-PhInstallerArguments $true | ForEach-Object { $_ | Should -BeLike '/*' } }
+}
+
+Describe 'Reset-PhFolderAccess' {
+    BeforeEach {
+        $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory (Join-Path $dir 'sub') -Force | Out-Null
+        Set-Content (Join-Path $dir 'sub\a.txt') 'a'
+    }
+    It 'removes an Everyone: full control entry from the folder and what is in it' {
+        $everyone = (New-Object Security.Principal.SecurityIdentifier('S-1-1-0')).Translate([Security.Principal.NTAccount]).Value
+        & icacls $dir /grant '*S-1-1-0:(OI)(CI)F' /T /Q | Out-Null
+        (Get-Acl $dir).Access | Where-Object { -not $_.IsInherited -and "$($_.IdentityReference)" -eq $everyone } | Should -Not -BeNullOrEmpty
+        Reset-PhFolderAccess $dir
+        foreach ($p in $dir, (Join-Path $dir 'sub'), (Join-Path $dir 'sub\a.txt')) {
+            @((Get-Acl $p).Access | Where-Object { -not $_.IsInherited }).Count | Should -Be 0
+        }
+    }
+    It 'leaves only inherited entries on a folder that had its own' {
+        $acl = Get-Acl $dir; $acl.SetAccessRuleProtection($true, $true); Set-Acl $dir $acl
+        Reset-PhFolderAccess $dir
+        (Get-Acl $dir).AreAccessRulesProtected | Should -BeFalse
+    }
+    It 'is fine for a folder that has the usual permissions already' { { Reset-PhFolderAccess $dir } | Should -Not -Throw }
+    It 'fails for a folder that does not exist' { { Reset-PhFolderAccess (Join-Path $TestDrive 'none') } | Should -Throw '*is missing*' }
+    It 'fails for a file' { { Reset-PhFolderAccess (Join-Path $dir 'sub\a.txt') } | Should -Throw '*is missing*' }
+    It 'fails when icacls fails' {
+        Mock Test-Path { $true }
+        { Reset-PhFolderAccess 'Q:\no\such\drive' } | Should -Throw '*icacls exit code*'
+    }
+}
+
+Describe 'Install-PhAlwaysConnected' {
+    BeforeEach {
+        $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $setupFile = Join-Path $dir 'setup.exe'
+        New-Item -ItemType Directory $dir | Out-Null; Set-Content $setupFile 'installer'
+        $dep = Get-PhDependency
+        $dep.Url = 'https://example.invalid/setup.exe'
+        $dep.Sha256 = (Get-FileHash $setupFile -Algorithm SHA256).Hash
+        $script:setupFile = $setupFile
+        $script:installed = $null
+        Mock Invoke-WebRequest { Copy-Item -LiteralPath $script:setupFile -Destination $OutFile }
+        Mock Start-Process { $script:installed = [pscustomobject]@{ Version = [version]'1.4.1'; Dir = 'C:\AC'; Uninstaller = 'C:\AC\unins000.exe' }; [pscustomobject]@{ ExitCode = 0 } }
+        Mock Get-PhInstall { $script:installed }
+        Mock Get-PhServiceState { if ($script:installed) { 'Running' } }
+        Mock Test-PhDriverInstalled { $true }
+        Mock Reset-PhFolderAccess { }
+        Mock Write-Host { }
+    }
+    It 'downloads, checks and runs the installer silently, then fixes the folder permissions' {
+        $i = Install-PhAlwaysConnected $dep
+        $i.Dir | Should -Be 'C:\AC'
+        Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -like '*ParsecVDA-Always-Connected-v1.4.1-setup-x64.exe' -and $Wait -and $ArgumentList -contains '/VERYSILENT' }
+        Should -Invoke Reset-PhFolderAccess -Times 1 -ParameterFilter { $Dir -eq 'C:\AC' }
+    }
+    It 'skips the driver step when the driver is there, and installs it when it is not' {
+        Install-PhAlwaysConnected $dep | Out-Null
+        Should -Invoke Start-Process -ParameterFilter { $ArgumentList -contains '/MERGETASKS="!install_vdd"' }
+        $script:installed = $null; $script:drv = 0
+        Mock Test-PhDriverInstalled { ($script:drv++) -gt 0 }
+        Install-PhAlwaysConnected $dep | Out-Null
+        Should -Invoke Start-Process -ParameterFilter { $ArgumentList -notcontains '/MERGETASKS="!install_vdd"' }
+    }
+    It 'does not install again when this version and its service are there' {
+        $script:installed = [pscustomobject]@{ Version = [version]'1.4.1'; Dir = 'C:\AC'; Uninstaller = 'x' }
+        Install-PhAlwaysConnected $dep | Out-Null
+        Should -Invoke Invoke-WebRequest -Times 0
+        Should -Invoke Reset-PhFolderAccess -Times 1
+    }
+    It 'does not replace a newer version' {
+        $script:installed = [pscustomobject]@{ Version = [version]'2.0'; Dir = 'C:\AC'; Uninstaller = 'x' }
+        Install-PhAlwaysConnected $dep | Out-Null
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'installs over an older version, one without a version or one whose service is missing' {
+        foreach ($script:old in [version]'1.2.1', $null) {
+            $script:installed = [pscustomobject]@{ Version = $script:old; Dir = 'C:\AC'; Uninstaller = 'x' }
+            Install-PhAlwaysConnected $dep | Out-Null
+        }
+        Mock Get-PhServiceState { }
+        Install-PhAlwaysConnected $dep | Out-Null
+        Should -Invoke Start-Process -Times 3 -Exactly
+    }
+    It 'uses the pinned release when no dependency is given' {
+        Mock Invoke-WebRequest { Set-Content -LiteralPath $OutFile -Value 'not the release' }
+        { Install-PhAlwaysConnected } | Should -Throw "*$((Get-PhDependency).Url)*expected SHA-256*"
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'refuses a download that does not match the pin' {
+        $dep.Sha256 = '0' * 64
+        { Install-PhAlwaysConnected $dep } | Should -Throw '*does not match its expected SHA-256*'
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'reports an installer that fails' {
+        Mock Start-Process { [pscustomobject]@{ ExitCode = 5 } }
+        { Install-PhAlwaysConnected $dep } | Should -Throw '*exit code 5*'
+    }
+    It 'fails when the installer did not register it' {
+        Mock Start-Process { [pscustomobject]@{ ExitCode = 0 } }
+        { Install-PhAlwaysConnected $dep } | Should -Throw '*not registered as installed*'
+    }
+    It 'fails when the driver is still missing afterwards' {
+        Mock Test-PhDriverInstalled { $false }
+        { Install-PhAlwaysConnected $dep } | Should -Throw '*driver is not installed*'
+        Should -Invoke Reset-PhFolderAccess -Times 0
+    }
+    It 'removes its download folder, also when the download fails' {
+        $before = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'parsec-vda-ac-*' -Directory).Count
+        Install-PhAlwaysConnected $dep | Out-Null
+        $script:installed = $null
+        Mock Invoke-WebRequest { throw 'offline' }
+        { Install-PhAlwaysConnected $dep } | Should -Throw '*offline*'
+        @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'parsec-vda-ac-*' -Directory).Count | Should -Be $before
+    }
+}
+
+Describe 'Start-PhService' {
+    BeforeEach {
+        Mock Set-Service { }
+        Mock Start-Service { }
+        Mock Write-Host { }
+        Mock Wait-PhServiceState { $true }
+    }
+    It 'sets the service to start with Windows and starts it' {
+        Mock Get-PhServiceState { 'Stopped' }
+        Start-PhService
+        Should -Invoke Set-Service -ParameterFilter { $Name -eq 'ParsecVDAAC' -and "$StartupType" -eq 'Automatic' }
+        Should -Invoke Start-Service -Times 1 -ParameterFilter { $Name -eq 'ParsecVDAAC' }
+        Should -Invoke Wait-PhServiceState -ParameterFilter { $State -eq 'Running' }
+    }
+    It 'does not start a service that runs' {
+        Mock Get-PhServiceState { 'Running' }
+        Start-PhService
+        Should -Invoke Start-Service -Times 0
+        Should -Invoke Set-Service -Times 1
+    }
+    It 'fails without the service' {
+        Mock Get-PhServiceState { }
+        { Start-PhService } | Should -Throw '*is missing*'
+        Should -Invoke Set-Service -Times 0
+    }
+    It 'fails when the service does not start' {
+        Mock Get-PhServiceState { 'Stopped' }
+        Mock Wait-PhServiceState { $false }
+        { Start-PhService } | Should -Throw '*did not start*'
+    }
+    It 'passes an error of Windows on' {
+        Mock Get-PhServiceState { 'Stopped' }
+        Mock Start-Service { throw 'Access is denied' }
+        { Start-PhService } | Should -Throw '*denied*'
+    }
+}
+
+Describe 'Uninstall-PhAlwaysConnected' {
+    BeforeEach {
+        $un = Join-Path $TestDrive 'unins000.exe'; Set-Content $un 'u'
+        $script:un = $un
+        Mock Get-PhInstall { [pscustomobject]@{ Version = [version]'1.4.1'; Dir = $TestDrive; Uninstaller = $script:un } }
+        Mock Start-Process { [pscustomobject]@{ ExitCode = 0 } }
+        Mock Wait-PhServiceState { $true }
+    }
+    It 'runs its uninstaller silently and waits until the service is gone' {
+        Uninstall-PhAlwaysConnected | Should -BeTrue
+        Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -eq $script:un -and $Wait -and $ArgumentList -contains '/VERYSILENT' }
+        Should -Invoke Wait-PhServiceState -ParameterFilter { -not $State }
+    }
+    It 'returns false when it is not installed' {
+        Mock Get-PhInstall { }
+        Uninstall-PhAlwaysConnected | Should -BeFalse
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'returns false when no uninstaller is registered' {
+        Mock Get-PhInstall { [pscustomobject]@{ Version = $null; Dir = 'C:\x'; Uninstaller = '' } }
+        Uninstall-PhAlwaysConnected | Should -BeFalse
+    }
+    It 'fails when the uninstaller is missing' {
+        Mock Get-PhInstall { [pscustomobject]@{ Uninstaller = 'C:\no\such\unins000.exe' } }
+        { Uninstall-PhAlwaysConnected } | Should -Throw '*is missing*'
+    }
+    It 'fails when the uninstaller fails' {
+        Mock Start-Process { [pscustomobject]@{ ExitCode = 3 } }
+        { Uninstall-PhAlwaysConnected } | Should -Throw '*exit code 3*'
+    }
+    It 'fails when the service is still there afterwards' {
+        Mock Wait-PhServiceState { $false }
+        { Uninstall-PhAlwaysConnected } | Should -Throw '*still there*'
     }
 }
 
@@ -264,524 +453,156 @@ Describe 'Get-PhHyperVVideoState' {
     }
 }
 
-Describe 'Set-PhHyperVVideo' {
-    BeforeEach {
-        Mock Enable-PnpDevice { }
-        Mock Disable-PnpDevice { }
-    }
-    It 'turns a working adapter off' {
-        Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 0 } }
-        Set-PhHyperVVideo $false | Should -Be 'Off'
-        Should -Invoke Disable-PnpDevice -Times 1 -ParameterFilter { $InstanceId -eq 'VMBUS\X' -and -not $Confirm }
-        Should -Invoke Enable-PnpDevice -Times 0
-    }
+Describe 'Enable-PhHyperVVideo' {
+    BeforeEach { Mock Enable-PnpDevice { } }
     It 'turns an adapter that is off back on' {
         Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 22 } }
-        Set-PhHyperVVideo $true | Should -Be 'On'
+        Enable-PhHyperVVideo | Should -BeTrue
         Should -Invoke Enable-PnpDevice -Times 1 -ParameterFilter { $InstanceId -eq 'VMBUS\X' -and -not $Confirm }
-        Should -Invoke Disable-PnpDevice -Times 0
     }
-    It 'leaves an adapter that is already as wanted' {
-        Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 22 } }
-        Set-PhHyperVVideo $false | Should -Be 'Off'
+    It 'leaves an adapter that is on' {
         Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 0 } }
-        Set-PhHyperVVideo $true | Should -Be 'On'
+        Enable-PhHyperVVideo | Should -BeFalse
         Should -Invoke Enable-PnpDevice -Times 0
-        Should -Invoke Disable-PnpDevice -Times 0
     }
-    It 'does nothing and returns nothing without the adapter' {
+    It 'does nothing without the adapter' {
         Mock Get-PhHyperVVideo { }
-        Set-PhHyperVVideo $false | Should -BeNullOrEmpty
-        Set-PhHyperVVideo $true | Should -BeNullOrEmpty
-        Should -Invoke Disable-PnpDevice -Times 0
+        Enable-PhHyperVVideo | Should -BeFalse
+        Should -Invoke Enable-PnpDevice -Times 0
     }
-    It 'fails when Windows refuses to change it' {
-        Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 0 } }
-        Mock Disable-PnpDevice { throw 'Access is denied' }
-        { Set-PhHyperVVideo $false } | Should -Throw '*denied*'
+    It 'fails when Windows refuses to turn it on' {
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 22 } }
+        Mock Enable-PnpDevice { throw 'Access is denied' }
+        { Enable-PhHyperVVideo } | Should -Throw '*denied*'
     }
-    It 'property: always ends in the state asked for' {
+    It 'property: turns it on exactly when it is off' {
         $rng = New-Object Random 9
-        for ($i = 0; $i -lt 100; $i++) {
-            $script:code = if ($rng.Next(2)) { 22 } else { 0 }; $want = [bool]$rng.Next(2)
+        for ($i = 0; $i -lt 50; $i++) {
+            $script:code = @(0, 22, 43)[$rng.Next(3)]
             Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = $script:code } }
-            Set-PhHyperVVideo $want | Should -Be $(if ($want) { 'On' } else { 'Off' })
+            Enable-PhHyperVVideo | Should -Be ($script:code -eq 22)
         }
-    }
-}
-
-Describe 'Get-PhDisplayModes' {
-    BeforeAll { $modes = @(Get-PhDisplayModes) }
-    It 'has the 27 resolutions of the driver, from 4096x2160 down to 1280x720' {
-        $modes.Count | Should -Be 27
-        "$($modes[0].Width)x$($modes[0].Height)" | Should -Be '4096x2160'
-        "$($modes[-1].Width)x$($modes[-1].Height)" | Should -Be '1280x720'
-    }
-    It 'offers every refresh rate the driver has for 1920x1080 and 2560x1440' {
-        foreach ($r in '1920x1080', '2560x1440') {
-            ($modes | Where-Object { "$($_.Width)x$($_.Height)" -eq $r }).Rates | Should -Be @(24, 30, 60, 144, 240)
-        }
-    }
-    It 'offers only 60 Hz where the driver has nothing else' {
-        ($modes | Where-Object { $_.Width -eq 2880 -and $_.Height -eq 1800 }).Rates | Should -Be @(60)
-    }
-    It 'names the common resolutions' {
-        ($modes | Where-Object { $_.Width -eq 3840 -and $_.Height -eq 2160 }).Name | Should -Be '4K UHD'
-        ($modes | Where-Object { $_.Width -eq 1366 }).Name | Should -Be ''
-    }
-    It 'has every resolution once, from the widest down' {
-        @($modes | ForEach-Object { "$($_.Width)x$($_.Height)" } | Select-Object -Unique).Count | Should -Be $modes.Count
-        for ($i = 1; $i -lt $modes.Count; $i++) { $modes[$i].Width | Should -BeLessOrEqual $modes[$i - 1].Width }
-    }
-    It 'property: every mode has 60 Hz and only rates from 24 to 240, in order' {
-        foreach ($m in $modes) {
-            $m.Rates | Should -Contain 60
-            $m.Rates | ForEach-Object { $_ | Should -BeIn @(24, 30, 60, 144, 240) }
-            ($m.Rates -join ',') | Should -Be ((@($m.Rates) | Sort-Object) -join ',')
-            $m.Width | Should -BeGreaterThan $m.Height
-        }
-    }
-}
-
-Describe 'ConvertTo-PhDisplayMode and Format-PhDisplayMode' {
-    It 'reads a mode' {
-        $m = ConvertTo-PhDisplayMode '2560x1440@144'
-        $m.Width | Should -Be 2560; $m.Height | Should -Be 1440; $m.Hz | Should -Be 144
-    }
-    It 'reads spaces and an upper-case X' { Format-PhDisplayMode (ConvertTo-PhDisplayMode ' 3840 X 2160 @ 60 ') | Should -Be '3840x2160@60' }
-    It 'reads the smallest and the largest mode' {
-        (ConvertTo-PhDisplayMode '1280x720@240').Hz | Should -Be 240
-        (ConvertTo-PhDisplayMode '4096x2160@24').Width | Should -Be 4096
-    }
-    It 'refuses text that is not a mode' {
-        foreach ($bad in '', $null, '1920x1080', '1920*1080@60', 'x@60', '1920x1080@', 'axb@c', '1920x1080@60Hz', '-1920x1080@60', '1920x1080@60@60') {
-            { ConvertTo-PhDisplayMode $bad } | Should -Throw '*is not a resolution*'
-        }
-    }
-    It 'refuses a resolution the driver does not have' {
-        { ConvertTo-PhDisplayMode '1024x768@60' } | Should -Throw '*has no 1024x768 resolution*'
-        { ConvertTo-PhDisplayMode '1080x1920@60' } | Should -Throw '*has no 1080x1920*'
-    }
-    It 'refuses a refresh rate the resolution does not have, and names the ones it has' {
-        { ConvertTo-PhDisplayMode '1920x1080@75' } | Should -Throw '*only at 24, 30, 60, 144, 240 Hz, not 75 Hz*'
-        { ConvertTo-PhDisplayMode '2880x1800@144' } | Should -Throw '*only at 60 Hz*'
-        { ConvertTo-PhDisplayMode '1280x720@24' } | Should -Throw '*not 24 Hz*'
-    }
-    It 'formats a mode' { Format-PhDisplayMode ([pscustomobject]@{ Width = 1920; Height = 1080; Hz = 60 }) | Should -Be '1920x1080@60' }
-    It 'the default is a mode the driver has' { Format-PhDisplayMode (ConvertTo-PhDisplayMode (Get-PhDefaultResolution)) | Should -Be '1920x1080@60' }
-    It 'property: every mode of the driver formats and reads back to itself' {
-        foreach ($m in Get-PhDisplayModes) {
-            foreach ($hz in $m.Rates) {
-                $text = Format-PhDisplayMode ([pscustomobject]@{ Width = $m.Width; Height = $m.Height; Hz = $hz })
-                Format-PhDisplayMode (ConvertTo-PhDisplayMode $text) | Should -Be $text
-            }
-        }
-    }
-    It 'property: random modes are read exactly when the driver has them' {
-        $rng = New-Object Random 31
-        $known = @{}; foreach ($m in Get-PhDisplayModes) { foreach ($hz in $m.Rates) { $known["$($m.Width)x$($m.Height)@$hz"] = $true } }
-        $widths = @(1280, 1920, 2560, 3840, 1024, 4096, 2880); $heights = @(720, 1080, 1440, 2160, 768, 1800, 1600); $rates = @(24, 30, 50, 60, 75, 144, 165, 240)
-        for ($i = 0; $i -lt 300; $i++) {
-            $text = '{0}x{1}@{2}' -f $widths[$rng.Next($widths.Count)], $heights[$rng.Next($heights.Count)], $rates[$rng.Next($rates.Count)]
-            if ($known[$text]) { Format-PhDisplayMode (ConvertTo-PhDisplayMode $text) | Should -Be $text }
-            else { { ConvertTo-PhDisplayMode $text } | Should -Throw '*Parsec virtual display has*' }
-        }
-    }
-}
-
-Describe 'Get-PhSavedResolution and Set-PhSavedResolution' {
-    BeforeEach { $script:PhSettingsKey = "TestRegistry:\$([guid]::NewGuid().ToString('N'))\ParsecVdd" }
-    It 'saves a resolution, creating the key, and reads it back' {
-        Set-PhSavedResolution '2560x1440@60' | Should -Be '2560x1440@60'
-        Get-PhSavedResolution | Should -Be '2560x1440@60'
-        (Get-Item $script:PhSettingsKey).GetValueKind('Resolution') | Should -Be 'String'
-    }
-    It 'saves it in its usual spelling' {
-        Set-PhSavedResolution ' 3840 X 2160 @ 144 ' | Should -Be '3840x2160@144'
-        Get-PhSavedResolution | Should -Be '3840x2160@144'
-    }
-    It 'replaces a saved one' {
-        Set-PhSavedResolution '1920x1080@60' | Out-Null
-        Set-PhSavedResolution '1280x720@60' | Out-Null
-        Get-PhSavedResolution | Should -Be '1280x720@60'
-    }
-    It 'refuses to save a resolution the driver does not have, and keeps the old one' {
-        Set-PhSavedResolution '1920x1080@60' | Out-Null
-        { Set-PhSavedResolution '1920x1080@75' } | Should -Throw
-        Get-PhSavedResolution | Should -Be '1920x1080@60'
-    }
-    It 'reads nothing when none is saved' { Get-PhSavedResolution | Should -BeNullOrEmpty }
-    It 'reads nothing for a saved value that is not valid' {
-        New-Item -Path $script:PhSettingsKey -Force | New-ItemProperty -Name Resolution -Value 'garbage' | Out-Null
-        Get-PhSavedResolution | Should -BeNullOrEmpty
     }
 }
 
 Describe 'Get-PhScreen' {
     BeforeAll { $s = Get-PhScreen }
     It 'compiles the helper type' { $s.GetType().FullName | Should -Be 'ParsecHeadless.Screen' }
-    It 'has Find, GetMode and SetMode' { ($s | Get-Member -Name Find, GetMode, SetMode).Count | Should -Be 3 }
+    It 'has Find, Primary, GetMode and MakePrimary' { ($s | Get-Member -Name Find, Primary, GetMode, MakePrimary).Count | Should -Be 4 }
     It 'reuses the type when called again' { (Get-PhScreen).GetType() | Should -Be $s.GetType() }
     It 'finds no display for a monitor that is not there' { $s.Find('NOSUCHMONITOR-' + [guid]::NewGuid().ToString('N')) | Should -BeNullOrEmpty }
-    It 'reads no mode and sets none for a display that is not there' {
+    It 'reads no mode and changes nothing for a display that is not there' {
         $s.GetMode('\\.\NOSUCHDISPLAY99') | Should -BeNullOrEmpty
-        $s.SetMode('\\.\NOSUCHDISPLAY99', 1920, 1080, 60) | Should -Be -1
+        $s.MakePrimary('\\.\NOSUCHDISPLAY99') | Should -Be -1
     }
-    It 'reads a display of this session as width, height and rate (an empty id finds any monitor)' {
+    It 'reads a display of this session, and names the main display among them (an empty id finds any monitor)' {
         $d = $s.Find('')
         if ($d) {
             $d | Should -Match '^\\\\\.\\DISPLAY\d+$'
             $m = $s.GetMode($d)
             $m.Count | Should -Be 3; $m[0] | Should -BeGreaterThan 0; $m[1] | Should -BeGreaterThan 0
+            $s.Primary() | Should -Match '^\\\\\.\\DISPLAY\d+$'
         } else { $s.Find('PSCCDD0') | Should -BeNullOrEmpty }
     }
 }
 
 Describe 'Get-PhVirtualDisplay' {
-    BeforeAll {
-        function New-FakeScreen($Device, $Mode) {
-            $f = [pscustomobject]@{ Device = $Device; Mode = $Mode; Asked = $null }
-            Add-Member -InputObject $f -MemberType ScriptMethod -Name Find -Value { param($id) $this.Asked = $id; $this.Device }
-            Add-Member -InputObject $f -MemberType ScriptMethod -Name GetMode -Value { param($d) $this.Mode }
-            $f
-        }
+    It 'returns the display, its mode and whether it is the main display' {
+        $d = Get-PhVirtualDisplay (New-FakeScreen -Mode @(2560, 1440, 60) -Primary '\\.\DISPLAY2')
+        $d.Device | Should -Be '\\.\DISPLAY2'
+        "$($d.Width)x$($d.Height)@$($d.Hz)" | Should -Be '2560x1440@60'
+        $d.Primary | Should -BeTrue
     }
-    It 'returns the display and its mode' {
-        $d = Get-PhVirtualDisplay (New-FakeScreen '\\.\DISPLAY3' @(2560, 1440, 60))
-        $d.Device | Should -Be '\\.\DISPLAY3'
-        Format-PhDisplayMode $d | Should -Be '2560x1440@60'
-    }
+    It 'is not the main display when another one is' { (Get-PhVirtualDisplay (New-FakeScreen)).Primary | Should -BeFalse }
+    It 'is not the main display when there is none' { (Get-PhVirtualDisplay (New-FakeScreen -Primary $null)).Primary | Should -BeFalse }
     It 'looks for the Parsec monitor' {
-        $f = New-FakeScreen $null $null
+        $f = New-FakeScreen
         Get-PhVirtualDisplay $f | Out-Null
         $f.Asked | Should -Be 'PSCCDD0'
     }
-    It 'returns nothing without a virtual display' { Get-PhVirtualDisplay (New-FakeScreen $null @(1, 2, 3)) | Should -BeNullOrEmpty }
-    It 'returns nothing when its mode cannot be read' { Get-PhVirtualDisplay (New-FakeScreen '\\.\DISPLAY3' $null) | Should -BeNullOrEmpty }
+    It 'returns nothing without a virtual display' { Get-PhVirtualDisplay (New-FakeScreen -After 1) | Should -BeNullOrEmpty }
+    It 'returns nothing when its mode cannot be read' { Get-PhVirtualDisplay (New-FakeScreen -Mode $null) | Should -BeNullOrEmpty }
     It 'uses the real screen when none is given' {
-        Mock Get-PhScreen { New-FakeScreen '\\.\DISPLAY9' @(1920, 1080, 60) }
-        (Get-PhVirtualDisplay).Device | Should -Be '\\.\DISPLAY9'
+        Mock Get-PhScreen { New-FakeScreen }
+        (Get-PhVirtualDisplay).Device | Should -Be '\\.\DISPLAY2'
         Should -Invoke Get-PhScreen -Times 1
     }
 }
 
-Describe 'Invoke-PhApplyResolution and Update-PhResolution' {
-    BeforeAll {
-        # A fake screen whose virtual display appears after $After lookups; records the modes set on it.
-        function New-FakeScreen([int]$After = 0, $Mode = @(1920, 1080, 60), [int]$Code = 0) {
-            $f = [pscustomobject]@{ Calls = 0; After = $After; Mode = $Mode; Code = $Code; Set = @() }
-            Add-Member -InputObject $f -MemberType ScriptMethod -Name Find -Value { param($id) $this.Calls++; if ($this.Calls -gt $this.After) { '\\.\DISPLAY2' } }
-            Add-Member -InputObject $f -MemberType ScriptMethod -Name GetMode -Value { param($d) $this.Mode }
-            Add-Member -InputObject $f -MemberType ScriptMethod -Name SetMode -Value { param($d, $w, $h, $hz) $this.Set += , @($d, $w, $h, $hz); $this.Code }
-            $f
-        }
-    }
+Describe 'Set-PhVirtualDisplayPrimary' {
     BeforeEach {
-        $script:PhSettingsKey = "TestRegistry:\$([guid]::NewGuid().ToString('N'))\ParsecVdd"
-        Set-PhSavedResolution '2560x1440@144' | Out-Null
         $script:clock = [datetime]'2026-01-01'
         Mock Get-Date { $script:clock }
         Mock Start-Sleep { $script:clock = $script:clock.AddSeconds($Seconds) }
         Mock Write-Host { }
         Mock Write-Warning { }
     }
-    It 'sets the saved resolution on the virtual display' {
+    It 'makes the virtual display the main display' {
         $f = New-FakeScreen
-        Invoke-PhApplyResolution $f | Should -BeTrue
-        $f.Set.Count | Should -Be 1
-        $f.Set[0] | Should -Be @('\\.\DISPLAY2', 2560, 1440, 144)
+        Set-PhVirtualDisplayPrimary $f | Should -BeTrue
+        $f.Made | Should -Be @('\\.\DISPLAY2')
+        Should -Invoke Write-Host -ParameterFilter { "$Object" -like 'Made the Parsec virtual display the main display*' }
+    }
+    It 'leaves it when it is the main display already' {
+        $f = New-FakeScreen -Primary '\\.\DISPLAY2'
+        Set-PhVirtualDisplayPrimary $f | Should -BeTrue
+        $f.Made.Count | Should -Be 0
     }
     It 'waits for the virtual display to appear' {
-        $f = New-FakeScreen -After 5
-        Invoke-PhApplyResolution $f 60 | Should -BeTrue
-        Should -Invoke Start-Sleep -Times 5 -Exactly
-        $f.Set.Count | Should -Be 1
+        $f = New-FakeScreen -After 4
+        Set-PhVirtualDisplayPrimary $f 20 | Should -BeTrue
+        Should -Invoke Start-Sleep -Times 4 -Exactly
     }
-    It 'gives up when the display does not appear in time' {
+    It 'gives up when it does not appear in time, and says what to do' {
         $f = New-FakeScreen -After 1000
-        Invoke-PhApplyResolution $f 10 | Should -BeFalse
-        Should -Invoke Start-Sleep -Times 10 -Exactly
-        $f.Set.Count | Should -Be 0
-        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*no Parsec virtual display*' }
+        Set-PhVirtualDisplayPrimary $f 5 | Should -BeFalse
+        $f.Made.Count | Should -Be 0
+        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*no Parsec virtual display in this session*Settings > Display*' }
     }
-    It 'does not wait with a time limit of 0' {
-        Invoke-PhApplyResolution (New-FakeScreen -After 1) 0 | Should -BeFalse
-        Should -Invoke Start-Sleep -Times 0
-    }
-    It 'leaves a display that already has the resolution' {
-        $f = New-FakeScreen -Mode @(2560, 1440, 144)
-        Invoke-PhApplyResolution $f | Should -BeTrue
-        $f.Set.Count | Should -Be 0
-    }
-    It 'reports a mode Windows refuses' {
-        Invoke-PhApplyResolution (New-FakeScreen -Code -2) | Should -BeFalse
-        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*did not set 2560x1440@144*code -2*' }
-    }
-    It 'does nothing when no resolution is saved' {
-        $script:PhSettingsKey = 'TestRegistry:\Nothing'
-        $f = New-FakeScreen
-        Invoke-PhApplyResolution $f | Should -BeFalse
-        $f.Calls | Should -Be 0
+    It 'reports a change Windows refuses' {
+        Set-PhVirtualDisplayPrimary (New-FakeScreen -Code -2) | Should -BeFalse
+        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*code -2*' }
     }
     It 'uses the real screen when none is given' {
-        Mock Get-PhScreen { New-FakeScreen -Mode @(2560, 1440, 144) }
-        Invoke-PhApplyResolution | Should -BeTrue
+        Mock Get-PhScreen { New-FakeScreen -Primary '\\.\DISPLAY2' }
+        Set-PhVirtualDisplayPrimary | Should -BeTrue
         Should -Invoke Get-PhScreen -Times 1
     }
-    It 'Update-PhResolution saves the new resolution and sets it now, without waiting' {
-        $f = New-FakeScreen
-        Update-PhResolution '3840x2160@60' $f
-        Get-PhSavedResolution | Should -Be '3840x2160@60'
-        $f.Set[0] | Should -Be @('\\.\DISPLAY2', 3840, 2160, 60)
-        Should -Invoke Start-Sleep -Times 0
-    }
-    It 'Update-PhResolution saves it even without a virtual display now' {
-        Update-PhResolution '1280x720@60' (New-FakeScreen -After 1)
-        Get-PhSavedResolution | Should -Be '1280x720@60'
-        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*next sign-in*' }
-    }
-    It 'Update-PhResolution refuses a resolution the driver does not have and keeps the saved one' {
-        $f = New-FakeScreen
-        { Update-PhResolution '1920x1080@75' $f } | Should -Throw
-        Get-PhSavedResolution | Should -Be '2560x1440@144'
-        $f.Set.Count | Should -Be 0
-    }
-    It 'property: always ends with the saved resolution on the display when it appears in time' {
+    It 'property: the display is the main one exactly when it appears in time' {
         $rng = New-Object Random 77
-        $all = foreach ($m in Get-PhDisplayModes) { foreach ($hz in $m.Rates) { "$($m.Width)x$($m.Height)@$hz" } }
         for ($i = 0; $i -lt 40; $i++) {
-            $want = $all[$rng.Next($all.Count)]; $after = $rng.Next(0, 8); $limit = $rng.Next(0, 10)
-            Set-PhSavedResolution $want | Out-Null
-            $f = New-FakeScreen -After $after -Mode @(1, 1, 1)
-            $ok = Invoke-PhApplyResolution $f $limit
-            $ok | Should -Be ($after -le $limit)
-            if ($ok) { ('{1}x{2}@{3}' -f $f.Set[0]) | Should -Be $want }
+            $after = $rng.Next(0, 8); $limit = $rng.Next(0, 10)
+            $f = New-FakeScreen -After $after
+            Set-PhVirtualDisplayPrimary $f $limit | Should -Be ($after -le $limit)
+            $f.Made.Count | Should -Be $(if ($after -le $limit) { 1 } else { 0 })
         }
     }
 }
 
-Describe 'Save-PhScriptCopy' {
-    BeforeEach { $saved = $script:PhSelf }
-    AfterEach { $script:PhSelf = $saved }
-    It 'saves the text of this script next to the app' {
-        $p = Save-PhScriptCopy $TestDrive
-        $p | Should -Be (Join-Path $TestDrive 'Enable-ParsecHeadless.ps1')
-        Get-Content -LiteralPath $p -Raw | Should -Be $script:PhSelf
+Describe 'Get-PhNative' {
+    BeforeAll { $n = Get-PhNative }
+    It 'compiles the helper type' { 'ParsecHeadless.Native' -as [type] | Should -Not -BeNullOrEmpty }
+    It 'returns an object with DeleteSecret' {
+        $n.GetType().FullName | Should -Be 'ParsecHeadless.Native'
+        ($n | Get-Member -Name DeleteSecret).Count | Should -Be 1
     }
-    It 'saves the whole script, which can run the resolution task' {
-        $text = Get-Content -LiteralPath (Save-PhScriptCopy $TestDrive) -Raw
-        $text | Should -BeLike '*function Invoke-PhApplyResolution*'
-        $text | Should -BeLike '*Invoke-PhMain @PSBoundParameters*'
-        $text.Trim() | Should -Be (Get-Content (Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1') -Raw).Trim()
+    It 'reuses the type when called again' { (Get-PhNative).GetType() | Should -Be $n.GetType() }
+    It 'deleting a secret that is not there is fine as administrator, and refused otherwise' {
+        $name = 'ParsecHeadlessMissing' + [guid]::NewGuid().ToString('N')
+        if (Test-PhAdmin) { { $n.DeleteSecret($name) } | Should -Not -Throw } else { { $n.DeleteSecret($name) } | Should -Throw }
     }
-    It 'saves it as plain ASCII' {
-        $p = Save-PhScriptCopy $TestDrive
-        @([IO.File]::ReadAllBytes($p) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+    It 'fails for an empty name as non-administrator, or deletes nothing as administrator' {
+        if (Test-PhAdmin) { { $n.DeleteSecret('ParsecHeadlessEmpty') } | Should -Not -Throw } else { { $n.DeleteSecret('') } | Should -Throw }
     }
-    It 'replaces an older copy' {
-        Set-Content (Join-Path $TestDrive 'Enable-ParsecHeadless.ps1') 'old'
-        Get-Content (Save-PhScriptCopy $TestDrive) -Raw | Should -Not -Be "old`r`n"
-    }
-    It 'fails when the text of the script is not known' {
-        $script:PhSelf = ''
-        { Save-PhScriptCopy $TestDrive } | Should -Throw '*not known*'
-    }
-    It 'fails for a folder that does not exist' { { Save-PhScriptCopy (Join-Path $TestDrive 'none') } | Should -Throw }
 }
 
-Describe 'Install-PhParsecVdd' {
+Describe 'what older versions set up' {
     BeforeEach {
-        $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory -Path $dir | Out-Null
-        $dep = New-FakeRelease $dir
-        $install = Join-Path $dir 'app'
-        Mock Invoke-WebRequest { Copy-Item -LiteralPath $script:releaseZip -Destination $OutFile }
-        Mock Start-Process { [pscustomobject]@{ ExitCode = 0 } }
-        Mock Test-PhParsecSignature { $true }
-        Mock Write-Host { }
-        Mock Write-Warning { }
-    }
-    It 'downloads, checks, unpacks the app and installs the missing driver' {
-        $script:drv = 0
-        Mock Test-PhDriverInstalled { ($script:drv++) -gt 0 }
-        $exe = Install-PhParsecVdd $install $dep
-        $exe | Should -Be (Join-Path $install 'ParsecVDisplay.exe')
-        Test-Path $exe | Should -BeTrue
-        Get-Content (Join-Path $install '.version') | Should -Be '0.45.1'
-        Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -like '*parsec-vdd-0.45.0.0.exe' -and $ArgumentList -contains '/S' }
-    }
-    It 'does nothing when this version and the driver are already there' {
-        Mock Test-PhDriverInstalled { $true }
-        Install-PhParsecVdd $install $dep | Out-Null
-        Install-PhParsecVdd $install $dep | Should -Be (Join-Path $install 'ParsecVDisplay.exe')
-        Should -Invoke Invoke-WebRequest -Times 1 -Exactly
-        Should -Invoke Start-Process -Times 0
-    }
-    It 'updates an older version' {
-        Mock Test-PhDriverInstalled { $true }
-        New-Item -ItemType Directory $install | Out-Null
-        Set-Content (Join-Path $install 'ParsecVDisplay.exe') 'old'; Set-Content (Join-Path $install '.version') '0.41'
-        Install-PhParsecVdd $install $dep | Out-Null
-        Get-Content (Join-Path $install 'ParsecVDisplay.exe') | Should -Be 'app'
-        Get-Content (Join-Path $install '.version') | Should -Be '0.45.1'
-    }
-    It 'refuses a download that does not match the pin, and installs nothing' {
-        Mock Test-PhDriverInstalled { $false }
-        $dep.Sha256 = '0' * 64
-        { Install-PhParsecVdd $install $dep } | Should -Throw '*does not match its expected SHA-256*'
-        Test-Path $install | Should -BeFalse
-        Should -Invoke Start-Process -Times 0
-    }
-    It 'removes its download folder even when the download fails' {
-        Mock Test-PhDriverInstalled { $false }
-        Mock Invoke-WebRequest { throw 'offline' }
-        $before = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'parsec-vdd-*' -Directory).Count
-        { Install-PhParsecVdd $install $dep } | Should -Throw '*offline*'
-        @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'parsec-vdd-*' -Directory).Count | Should -Be $before
-    }
-    It 'uses the pinned release when no dependency is given' {
-        Mock Test-PhDriverInstalled { $false }
-        Mock Invoke-WebRequest { Set-Content -LiteralPath $OutFile -Value 'not the release' }
-        { Install-PhParsecVdd $install } | Should -Throw "*$((Get-PhDependency).Url)*expected SHA-256*"
-        Should -Invoke Invoke-WebRequest -ParameterFilter { $Uri -eq (Get-PhDependency).Url }
-    }
-    It 'stops a running app before replacing it' {
-        Mock Test-PhDriverInstalled { $true }
-        Mock Get-Process { [pscustomobject]@{ Name = 'ParsecVDisplay' } } -ParameterFilter { $Name -eq 'ParsecVDisplay' }
-        Mock Stop-Process { }
-        Install-PhParsecVdd $install $dep | Out-Null
-        Should -Invoke Stop-Process -Times 1
-    }
-    It 'fails when the driver setup fails' {
-        Mock Test-PhDriverInstalled { $false }
-        Mock Start-Process { [pscustomobject]@{ ExitCode = 2 } }
-        { Install-PhParsecVdd $install $dep } | Should -Throw '*exit code 2*'
-    }
-    It 'fails when the driver is still missing after its setup' {
-        Mock Test-PhDriverInstalled { $false }
-        { Install-PhParsecVdd $install $dep } | Should -Throw '*adapter was not found*'
-    }
-    It 'does not replace a newer version with an older one' {
-        Mock Test-PhDriverInstalled { $true }
-        New-Item -ItemType Directory $install | Out-Null
-        Set-Content (Join-Path $install 'ParsecVDisplay.exe') 'newer'; Set-Content (Join-Path $install '.version') '0.46'
-        Install-PhParsecVdd $install $dep | Out-Null
-        Get-Content (Join-Path $install 'ParsecVDisplay.exe') | Should -Be 'newer'
-        Should -Invoke Invoke-WebRequest -Times 0
-    }
-    It 'installs over an app without a version file' {
-        Mock Test-PhDriverInstalled { $true }
-        New-Item -ItemType Directory $install | Out-Null
-        Set-Content (Join-Path $install 'ParsecVDisplay.exe') 'unknown'
-        Install-PhParsecVdd $install $dep | Out-Null
-        Get-Content (Join-Path $install 'ParsecVDisplay.exe') | Should -Be 'app'
-    }
-    It 'installs without a checksum when none is known, and warns' {
-        Mock Test-PhDriverInstalled { $true }
-        $dep.Sha256 = $null
-        Install-PhParsecVdd $install $dep | Out-Null
-        Get-Content (Join-Path $install '.version') | Should -Be '0.45.1'
-        Should -Invoke Write-Warning -Times 1 -ParameterFilter { $Message -like '*publishes no SHA-256*' }
-    }
-    It 'finds the driver setup in the zip when the dependency does not name it' {
-        $script:drv = 0
-        Mock Test-PhDriverInstalled { ($script:drv++) -gt 0 }
-        $dep.DriverSetup = $null
-        Install-PhParsecVdd $install $dep | Out-Null
-        Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -eq (Join-Path $install 'parsec-vdd-0.45.0.0.exe') }
-    }
-    It 'refuses to run a driver setup that is not signed by Parsec' {
-        Mock Test-PhDriverInstalled { $false }
-        Mock Test-PhParsecSignature { $false }
-        { Install-PhParsecVdd $install $dep } | Should -Throw '*not validly signed by Parsec*'
-        Should -Invoke Start-Process -Times 0
-    }
-    It 'fails when the driver setup is missing from the install folder' {
-        Mock Test-PhDriverInstalled { $false }
-        New-Item -ItemType Directory $install | Out-Null
-        Set-Content (Join-Path $install 'ParsecVDisplay.exe') 'app'; Set-Content (Join-Path $install '.version') '0.45.1'
-        { Install-PhParsecVdd $install $dep } | Should -Throw '*driver setup*is missing*'
-    }
-}
-
-Describe 'registry changes' {
-    BeforeEach {
-        $script:PhWinlogonKey = 'TestRegistry:\Winlogon'
-        $script:PhPasswordLessKey = 'TestRegistry:\PasswordLess\Device'
-        $script:PhProfileListKey = 'TestRegistry:\ProfileList'
-        $script:PhUsersRoot = 'TestRegistry:\Users'
-        foreach ($k in $script:PhWinlogonKey, $script:PhUsersRoot, $script:PhProfileListKey) { New-Item -Path $k -Force | Out-Null }
-    }
-
-    Context 'Set-PhPasswordLess' {
-        It 'creates the key and allows password sign-in with 0' {
-            Set-PhPasswordLess 0
-            Get-RegValue $script:PhPasswordLessKey 'DevicePasswordLessBuildVersion' | Should -Be 0
-        }
-        It 'sets 2 back' {
-            Set-PhPasswordLess 0; Set-PhPasswordLess 2
-            Get-RegValue $script:PhPasswordLessKey 'DevicePasswordLessBuildVersion' | Should -Be 2
-        }
-        It 'writes a DWORD' {
-            Set-PhPasswordLess 0
-            (Get-Item $script:PhPasswordLessKey).GetValueKind('DevicePasswordLessBuildVersion') | Should -Be 'DWord'
-        }
-        It 'keeps the other values of an existing key' {
-            New-Item -Path $script:PhPasswordLessKey -Force | Out-Null
-            New-ItemProperty -Path $script:PhPasswordLessKey -Name Other -Value 5 | Out-Null
-            Set-PhPasswordLess 0
-            Get-RegValue $script:PhPasswordLessKey 'Other' | Should -Be 5
-        }
-        It 'refuses other values' {
-            { Set-PhPasswordLess 1 } | Should -Throw
-            { Set-PhPasswordLess -1 } | Should -Throw
-        }
-    }
-
-    Context 'Enable-PhAutoSignIn and Disable-PhAutoSignIn' {
-        It 'turns auto sign-in on with the secret, not a plain-text password' {
-            $n = New-FakeNative
-            Enable-PhAutoSignIn ([pscustomobject]@{ Domain = 'PC'; User = 'me' }) 'p@ss' $n
-            Get-RegValue $script:PhWinlogonKey 'AutoAdminLogon' | Should -Be '1'
-            Get-RegValue $script:PhWinlogonKey 'DefaultUserName' | Should -Be 'me'
-            Get-RegValue $script:PhWinlogonKey 'DefaultDomainName' | Should -Be 'PC'
-            Get-RegValue $script:PhWinlogonKey 'DefaultPassword' | Should -BeNullOrEmpty
-            $n.Secrets['DefaultPassword'] | Should -Be 'p@ss'
-        }
-        It 'removes an old plain-text password and the sign-in count' {
-            New-ItemProperty -Path $script:PhWinlogonKey -Name DefaultPassword -Value 'old' | Out-Null
-            New-ItemProperty -Path $script:PhWinlogonKey -Name AutoLogonCount -Value 1 -PropertyType DWord | Out-Null
-            Enable-PhAutoSignIn ([pscustomobject]@{ Domain = 'PC'; User = 'me' }) 'x' (New-FakeNative)
-            $p = Get-ItemProperty $script:PhWinlogonKey
-            $p.PSObject.Properties.Name | Should -Not -Contain 'DefaultPassword'
-            $p.PSObject.Properties.Name | Should -Not -Contain 'AutoLogonCount'
-        }
-        It 'stores an empty password as an empty secret' {
-            $n = New-FakeNative
-            Enable-PhAutoSignIn ([pscustomobject]@{ Domain = 'MicrosoftAccount'; User = 'me@outlook.com' }) '' $n
-            $n.Secrets['DefaultPassword'] | Should -Be ''
-            Get-RegValue $script:PhWinlogonKey 'DefaultDomainName' | Should -Be 'MicrosoftAccount'
-        }
-        It 'changes nothing in the registry when the secret cannot be stored' {
-            $n = New-FakeNative
-            Add-Member -InputObject $n -MemberType ScriptMethod -Name StoreSecret -Value { throw 'Access is denied' } -Force
-            { Enable-PhAutoSignIn ([pscustomobject]@{ Domain = 'PC'; User = 'me' }) 'x' $n } | Should -Throw '*denied*'
-            Get-RegValue $script:PhWinlogonKey 'AutoAdminLogon' | Should -BeNullOrEmpty
-        }
-        It 'turns it off, deletes the secret and any plain-text password' {
-            $n = New-FakeNative
-            Enable-PhAutoSignIn ([pscustomobject]@{ Domain = 'PC'; User = 'me' }) 'x' $n
-            New-ItemProperty -Path $script:PhWinlogonKey -Name DefaultPassword -Value 'old' | Out-Null
-            Disable-PhAutoSignIn $n
-            Get-RegValue $script:PhWinlogonKey 'AutoAdminLogon' | Should -Be '0'
-            $n.Secrets.ContainsKey('DefaultPassword') | Should -BeTrue
-            $n.Secrets['DefaultPassword'] | Should -BeNullOrEmpty
-            (Get-ItemProperty $script:PhWinlogonKey).PSObject.Properties.Name | Should -Not -Contain 'DefaultPassword'
-        }
-        It 'turning it off when it was never on is fine' {
-            { Disable-PhAutoSignIn (New-FakeNative) } | Should -Not -Throw
-            Get-RegValue $script:PhWinlogonKey 'AutoAdminLogon' | Should -Be '0'
-        }
+        $root = "TestRegistry:\$([guid]::NewGuid().ToString('N'))"
+        $script:PhWinlogonKey = "$root\Winlogon"
+        $script:PhPasswordLessKey = "$root\PasswordLess\Device"
+        $script:PhLegacySettingsKey = "$root\HyperLaunchpad\ParsecVdd"
+        New-Item -Path $script:PhWinlogonKey -Force | Out-Null
     }
 
     Context 'Remove-PhWinlogonValues' {
@@ -805,182 +626,128 @@ Describe 'registry changes' {
         }
     }
 
-    Context 'Get-PhProfilePath' {
-        It 'reads the profile folder of a SID' {
-            New-Item -Path "$script:PhProfileListKey\S-1-5-21-1" -Force | New-ItemProperty -Name ProfileImagePath -Value 'C:\Users\me' | Out-Null
-            Get-PhProfilePath 'S-1-5-21-1' | Should -Be 'C:\Users\me'
+    Context 'Disable-PhAutoSignIn' {
+        It 'turns auto sign-in off and deletes the secret and a plain-text password' {
+            New-ItemProperty -Path $script:PhWinlogonKey -Name AutoAdminLogon -Value '1' | Out-Null
+            New-ItemProperty -Path $script:PhWinlogonKey -Name DefaultPassword -Value 'old' | Out-Null
+            $n = New-FakeNative
+            Disable-PhAutoSignIn $n
+            Get-RegValue $script:PhWinlogonKey 'AutoAdminLogon' | Should -Be '0'
+            $n.Deleted | Should -Be @('DefaultPassword')
+            (Get-ItemProperty $script:PhWinlogonKey).PSObject.Properties.Name | Should -Not -Contain 'DefaultPassword'
         }
-        It 'expands environment variables in it' {
-            New-Item -Path "$script:PhProfileListKey\S-1-5-21-2" -Force | New-ItemProperty -Name ProfileImagePath -Value '%SystemDrive%\Users\me' -PropertyType ExpandString | Out-Null
-            Get-PhProfilePath 'S-1-5-21-2' | Should -Be "$env:SystemDrive\Users\me"
+        It 'keeps the user name, so the sign-in screen still suggests it' {
+            New-ItemProperty -Path $script:PhWinlogonKey -Name DefaultUserName -Value 'me' | Out-Null
+            Disable-PhAutoSignIn (New-FakeNative)
+            Get-RegValue $script:PhWinlogonKey 'DefaultUserName' | Should -Be 'me'
         }
-        It 'expands a REG_SZ with a variable too' {
-            New-Item -Path "$script:PhProfileListKey\S-1-5-21-5" -Force | New-ItemProperty -Name ProfileImagePath -Value '%SystemDrive%\x' | Out-Null
-            Get-PhProfilePath 'S-1-5-21-5' | Should -Be "$env:SystemDrive\x"
+        It 'is fine when auto sign-in was never on' {
+            { Disable-PhAutoSignIn (New-FakeNative) } | Should -Not -Throw
+            Get-RegValue $script:PhWinlogonKey 'AutoAdminLogon' | Should -Be '0'
         }
-        It 'returns nothing for an unknown SID' { Get-PhProfilePath 'S-1-5-21-9' | Should -BeNullOrEmpty }
-        It 'returns nothing for an empty SID' { Get-PhProfilePath '' | Should -BeNullOrEmpty }
+        It 'writes the value as a string' {
+            Disable-PhAutoSignIn (New-FakeNative)
+            (Get-Item $script:PhWinlogonKey).GetValueKind('AutoAdminLogon') | Should -Be 'String'
+        }
+        It 'fails when the secret cannot be deleted' {
+            $n = New-FakeNative
+            Add-Member -InputObject $n -MemberType ScriptMethod -Name DeleteSecret -Value { throw 'Access is denied' } -Force
+            { Disable-PhAutoSignIn $n } | Should -Throw '*denied*'
+        }
     }
 
-    Context 'Set-PhAppSettings' {
-        It 'sets the options in a signed-in user hive' {
-            New-Item -Path "$script:PhUsersRoot\S-1-5-21-1" -Force | Out-Null
-            Set-PhAppSettings 'S-1-5-21-1' | Should -BeTrue
-            $k = "$script:PhUsersRoot\S-1-5-21-1\SOFTWARE\ParsecVDisplay"
-            Get-RegValue $k 'FallbackDisplay' | Should -Be 1
-            Get-RegValue $k 'KeepScreenOn' | Should -Be 1
-            (Get-Item $k).GetValueKind('FallbackDisplay') | Should -Be 'DWord'
+    Context 'Restore-PhPasswordLess' {
+        It 'creates the key and sets the Windows default 2' {
+            Restore-PhPasswordLess
+            Get-RegValue $script:PhPasswordLessKey 'DevicePasswordLessBuildVersion' | Should -Be 2
         }
-        It 'overwrites options the user turned off' {
-            $k = "$script:PhUsersRoot\S-1-5-21-1\SOFTWARE\ParsecVDisplay"
-            New-Item -Path $k -Force | New-ItemProperty -Name FallbackDisplay -Value 0 -PropertyType DWord | Out-Null
-            Set-PhAppSettings 'S-1-5-21-1' | Out-Null
-            Get-RegValue $k 'FallbackDisplay' | Should -Be 1
+        It 'replaces the 0 that older versions set' {
+            New-Item -Path $script:PhPasswordLessKey -Force | New-ItemProperty -Name DevicePasswordLessBuildVersion -Value 0 -PropertyType DWord | Out-Null
+            Restore-PhPasswordLess
+            Get-RegValue $script:PhPasswordLessKey 'DevicePasswordLessBuildVersion' | Should -Be 2
         }
-        It 'loads, sets and unloads the hive of an account that is not signed in' {
-            $profileDir = Join-Path $TestDrive 'profile'; New-Item -ItemType Directory $profileDir -Force | Out-Null
-            Set-Content (Join-Path $profileDir 'NTUSER.DAT') 'hive'
-            New-Item -Path "$script:PhProfileListKey\S-1-5-21-3" -Force | New-ItemProperty -Name ProfileImagePath -Value $profileDir | Out-Null
-            $script:regCalls = @()
-            Mock Invoke-PhReg { $script:regCalls += , $Arguments; if ($Arguments[0] -eq 'load') { New-Item -Path "$script:PhUsersRoot\ParsecHeadless" -Force | Out-Null }; 0 }
-            Set-PhAppSettings 'S-1-5-21-3' | Should -BeTrue
-            Get-RegValue "$script:PhUsersRoot\ParsecHeadless\SOFTWARE\ParsecVDisplay" 'KeepScreenOn' | Should -Be 1
-            $script:regCalls[0] | Should -Be @('load', 'HKU\ParsecHeadless', (Join-Path $profileDir 'NTUSER.DAT'))
-            $script:regCalls[1] | Should -Be @('unload', 'HKU\ParsecHeadless')
+        It 'writes a DWORD' {
+            Restore-PhPasswordLess
+            (Get-Item $script:PhPasswordLessKey).GetValueKind('DevicePasswordLessBuildVersion') | Should -Be 'DWord'
         }
-        It 'warns when the hive cannot be unloaded, but the options are set' {
-            $profileDir = Join-Path $TestDrive 'profile2'; New-Item -ItemType Directory $profileDir -Force | Out-Null
-            Set-Content (Join-Path $profileDir 'NTUSER.DAT') 'hive'
-            New-Item -Path "$script:PhProfileListKey\S-1-5-21-4" -Force | New-ItemProperty -Name ProfileImagePath -Value $profileDir | Out-Null
-            Mock Invoke-PhReg { if ($Arguments[0] -eq 'load') { New-Item -Path "$script:PhUsersRoot\ParsecHeadless" -Force | Out-Null; 0 } else { 1 } }
-            Mock Write-Warning { }
-            Set-PhAppSettings 'S-1-5-21-4' | Should -BeTrue
-            Should -Invoke Write-Warning -ParameterFilter { $Message -like '*Could not unload*' }
+        It 'keeps the other values of the key' {
+            New-Item -Path $script:PhPasswordLessKey -Force | New-ItemProperty -Name Other -Value 5 | Out-Null
+            Restore-PhPasswordLess
+            Get-RegValue $script:PhPasswordLessKey 'Other' | Should -Be 5
         }
-        It 'skips an account that never signed in' {
-            Mock Write-Warning { }
-            Mock Invoke-PhReg { 0 }
-            Set-PhAppSettings 'S-1-5-21-77' | Should -BeFalse
-            Should -Invoke Write-Warning -ParameterFilter { $Message -like '*has not signed in*' }
-            Should -Invoke Invoke-PhReg -Times 0
-        }
-        It 'skips a profile without NTUSER.DAT' {
-            New-Item -Path "$script:PhProfileListKey\S-1-5-21-6" -Force | New-ItemProperty -Name ProfileImagePath -Value (Join-Path $TestDrive 'empty') | Out-Null
-            Mock Write-Warning { }
-            Set-PhAppSettings 'S-1-5-21-6' | Should -BeFalse
-        }
-        It 'skips when the hive cannot be loaded' {
-            $profileDir = Join-Path $TestDrive 'profile3'; New-Item -ItemType Directory $profileDir -Force | Out-Null
-            Set-Content (Join-Path $profileDir 'NTUSER.DAT') 'hive'
-            New-Item -Path "$script:PhProfileListKey\S-1-5-21-8" -Force | New-ItemProperty -Name ProfileImagePath -Value $profileDir | Out-Null
-            Mock Invoke-PhReg { 1 }
-            Mock Write-Warning { }
-            Set-PhAppSettings 'S-1-5-21-8' | Should -BeFalse
-            Should -Invoke Write-Warning -ParameterFilter { $Message -like '*Could not open*' }
-            Should -Invoke Invoke-PhReg -Times 1
-        }
+        It 'can run twice' { { Restore-PhPasswordLess; Restore-PhPasswordLess } | Should -Not -Throw }
     }
-}
 
-Describe 'Invoke-PhReg' {
-    It 'returns 0 for a command that works' { Invoke-PhReg @('query', 'HKLM\SOFTWARE\Microsoft', '/ve') | Should -Be 0 }
-    It 'returns 1 for a key that is not there' { Invoke-PhReg @('query', 'HKLM\SOFTWARE\NoSuchKey-' + [guid]::NewGuid()) | Should -Be 1 }
-    It 'returns non-zero for a bad command' { Invoke-PhReg @('nonsense') | Should -Not -Be 0 }
-    It 'returns non-zero with no arguments' { Invoke-PhReg @() | Should -Not -Be 0 }
-    It 'prints nothing' { @(Invoke-PhReg @('query', 'HKLM\SOFTWARE\Microsoft', '/ve')).Count | Should -Be 1 }
-}
-
-Describe 'Register-PhParsecTask and Unregister-PhParsecTask' {
-    BeforeEach {
-        Mock New-ScheduledTaskAction { [pscustomobject]@{ Execute = $Execute; Arguments = $Argument; WorkingDirectory = $WorkingDirectory } }
-        Mock New-ScheduledTaskTrigger {
-            if ($AtLogOn) { [pscustomobject]@{ Kind = 'logon'; User = $User; Repetition = $null } }
-            else { [pscustomobject]@{ Kind = 'once'; Repetition = [pscustomobject]@{ Interval = 'PT{0}M' -f $RepetitionInterval.TotalMinutes } } }
+    Context 'Get-PhLegacyTasks' {
+        It 'lists the old tasks that are there' {
+            Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName } } -ParameterFilter { $TaskName -eq 'Parsec VDD (headless)' }
+            Mock Get-ScheduledTask { } -ParameterFilter { $TaskName -eq 'Parsec VDD (resolution)' }
+            Get-PhLegacyTasks | Should -Be @('Parsec VDD (headless)')
         }
-        Mock New-ScheduledTaskPrincipal { [pscustomobject]@{ UserId = $UserId; LogonType = $LogonType; RunLevel = $RunLevel } }
-        Mock New-ScheduledTaskSettingsSet { [pscustomobject]@{ Limit = $ExecutionTimeLimit; Multiple = $MultipleInstances; RestartCount = $RestartCount } }
-        Mock Register-ScheduledTask -RemoveParameterType Action, Trigger, Principal, Settings { $script:registered = @{ Name = $TaskName; Action = $Action; Trigger = $Trigger; Principal = $Principal; Settings = $Settings; Force = $Force } }
-        $script:registered = $null
+        It 'lists both when both are there' {
+            Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName } }
+            @(Get-PhLegacyTasks).Count | Should -Be 2
+        }
+        It 'lists none when none are there' {
+            Mock Get-ScheduledTask { }
+            @(Get-PhLegacyTasks).Count | Should -Be 0
+        }
+        It 'asks only for the old task names' {
+            Mock Get-ScheduledTask { }
+            Get-PhLegacyTasks | Out-Null
+            Should -Invoke Get-ScheduledTask -Times 2 -Exactly
+            Should -Invoke Get-ScheduledTask -ParameterFilter { $TaskName -in @('Parsec VDD (headless)', 'Parsec VDD (resolution)') } -Times 2 -Exactly
+        }
+        It 'finds no such task on this computer' { @(Get-PhLegacyTasks) | Should -Not -Contain 'something else' }
     }
-    It 'starts the app in the tray from its folder' {
-        Register-PhParsecTask 'T' 'C:\Program Files\ParsecVDisplay\ParsecVDisplay.exe' 'PC\me'
-        $script:registered.Action.Execute | Should -Be 'C:\Program Files\ParsecVDisplay\ParsecVDisplay.exe'
-        $script:registered.Action.Arguments | Should -Be '-silent'
-        $script:registered.Action.WorkingDirectory | Should -Be 'C:\Program Files\ParsecVDisplay'
-    }
-    It 'runs at the sign-in of that user and repeats every minute' {
-        Register-PhParsecTask 'T' 'C:\a\b.exe' 'PC\me'
-        $script:registered.Trigger.Kind | Should -Be 'logon'
-        $script:registered.Trigger.User | Should -Be 'PC\me'
-        $script:registered.Trigger.Repetition.Interval | Should -Be 'PT1M'
-    }
-    It 'runs as the user, interactively, with the highest rights' {
-        Register-PhParsecTask 'T' 'C:\a\b.exe' 'PC\me'
-        $script:registered.Principal.UserId | Should -Be 'PC\me'
-        "$($script:registered.Principal.LogonType)" | Should -Be 'Interactive'
-        "$($script:registered.Principal.RunLevel)" | Should -Be 'Highest'
-    }
-    It 'never stops the app, never starts a second one, and restarts it' {
-        Register-PhParsecTask 'T' 'C:\a\b.exe' 'PC\me'
-        $script:registered.Settings.Limit | Should -Be ([TimeSpan]::Zero)
-        "$($script:registered.Settings.Multiple)" | Should -Be 'IgnoreNew'
-        $script:registered.Settings.RestartCount | Should -Be 999
-    }
-    It 'replaces a task with the same name' {
-        Register-PhParsecTask 'My task' 'C:\a\b.exe' 'PC\me'
-        $script:registered.Name | Should -Be 'My task'
-        $script:registered.Force | Should -BeTrue
-    }
-    It 'fails when Windows refuses the task' {
-        Mock Register-ScheduledTask -RemoveParameterType Action, Trigger, Principal, Settings { throw 'Access is denied' }
-        { Register-PhParsecTask 'T' 'C:\a\b.exe' 'PC\me' } | Should -Throw '*denied*'
-    }
-    It 'the resolution task runs the saved script hidden with -ApplyResolution, from its folder' {
-        Register-PhResolutionTask 'R' 'C:\Program Files\ParsecVDisplay\Enable-ParsecHeadless.ps1' 'PC\me'
-        $a = $script:registered.Action
-        $a.Execute | Should -Be (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
-        $a.Arguments | Should -Be '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\Program Files\ParsecVDisplay\Enable-ParsecHeadless.ps1" -ApplyResolution'
-        $a.WorkingDirectory | Should -Be 'C:\Program Files\ParsecVDisplay'
-    }
-    It 'the resolution task runs once at the sign-in of that user, as that user, without extra rights' {
-        Register-PhResolutionTask 'R' 'C:\a\s.ps1' 'PC\me'
-        $script:registered.Trigger.Kind | Should -Be 'logon'
-        $script:registered.Trigger.User | Should -Be 'PC\me'
-        $script:registered.Trigger.Repetition | Should -BeNullOrEmpty
-        $script:registered.Principal.UserId | Should -Be 'PC\me'
-        "$($script:registered.Principal.LogonType)" | Should -Be 'Interactive'
-        "$($script:registered.Principal.RunLevel)" | Should -Be 'Limited'
-    }
-    It 'the resolution task is stopped after 5 minutes and never runs twice at once' {
-        Register-PhResolutionTask 'R' 'C:\a\s.ps1' 'PC\me'
-        $script:registered.Settings.Limit | Should -Be (New-TimeSpan -Minutes 5)
-        "$($script:registered.Settings.Multiple)" | Should -Be 'IgnoreNew'
-    }
-    It 'the resolution task replaces one with the same name' {
-        Register-PhResolutionTask 'My resolution' 'C:\a\s.ps1' 'PC\me'
-        $script:registered.Name | Should -Be 'My resolution'
-        $script:registered.Force | Should -BeTrue
-    }
-    It 'the resolution task fails when Windows refuses it' {
-        Mock Register-ScheduledTask -RemoveParameterType Action, Trigger, Principal, Settings { throw 'Access is denied' }
-        { Register-PhResolutionTask 'R' 'C:\a\s.ps1' 'PC\me' } | Should -Throw '*denied*'
-    }
-    It 'deletes an existing task and says so' {
-        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'T' } }
-        Mock Unregister-ScheduledTask { }
-        Unregister-PhParsecTask 'T' | Should -BeTrue
-        Should -Invoke Unregister-ScheduledTask -Times 1 -ParameterFilter { $TaskName -eq 'T' }
-    }
-    It 'returns false when there is no such task' {
-        Mock Get-ScheduledTask { }
-        Mock Unregister-ScheduledTask { }
-        Unregister-PhParsecTask 'T' | Should -BeFalse
-        Should -Invoke Unregister-ScheduledTask -Times 0
-    }
-    It 'fails when the task cannot be deleted' {
-        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'T' } }
-        Mock Unregister-ScheduledTask { throw 'busy' }
-        { Unregister-PhParsecTask 'T' } | Should -Throw '*busy*'
+
+    Context 'Remove-PhLegacySetup' {
+        BeforeEach {
+            Mock Get-PhLegacyTasks { @('Parsec VDD (headless)', 'Parsec VDD (resolution)') }
+            Mock Unregister-ScheduledTask { }
+            Mock Get-Process { } -ParameterFilter { $Name -eq 'ParsecVDisplay' }
+            Mock Enable-PhHyperVVideo { $false }
+            Mock Write-Host { }
+            New-ItemProperty -Path $script:PhWinlogonKey -Name AutoAdminLogon -Value '1' | Out-Null
+            New-Item -Path $script:PhLegacySettingsKey -Force | Out-Null
+        }
+        It 'deletes the old tasks, auto sign-in, its password and saved settings' {
+            $n = New-FakeNative
+            Remove-PhLegacySetup $n | Should -BeTrue
+            Should -Invoke Unregister-ScheduledTask -Times 2 -Exactly
+            Get-RegValue $script:PhWinlogonKey 'AutoAdminLogon' | Should -Be '0'
+            $n.Deleted | Should -Contain 'DefaultPassword'
+            Get-RegValue $script:PhPasswordLessKey 'DevicePasswordLessBuildVersion' | Should -Be 2
+            Test-Path $script:PhLegacySettingsKey | Should -BeFalse
+        }
+        It 'stops the Parsec VDD app the old task kept running' {
+            Mock Get-Process { [pscustomobject]@{ Name = 'ParsecVDisplay' } } -ParameterFilter { $Name -eq 'ParsecVDisplay' }
+            Mock Stop-Process { }
+            Remove-PhLegacySetup (New-FakeNative) | Out-Null
+            Should -Invoke Stop-Process -Times 1
+        }
+        It 'leaves auto sign-in alone when there is no old setup' {
+            Mock Get-PhLegacyTasks { @() }
+            Remove-PhLegacySetup (New-FakeNative) | Should -BeFalse
+            Get-RegValue $script:PhWinlogonKey 'AutoAdminLogon' | Should -Be '1'
+            Should -Invoke Unregister-ScheduledTask -Times 0
+        }
+        It 'turns Hyper-V Video back on, also without an old setup' {
+            Mock Get-PhLegacyTasks { @() }
+            Mock Enable-PhHyperVVideo { $true }
+            Remove-PhLegacySetup (New-FakeNative) | Should -BeTrue
+            Should -Invoke Write-Host -ParameterFilter { "$Object" -eq 'Turned the Hyper-V Video adapter back on.' }
+        }
+        It 'creates the native helper when none is given' {
+            Mock Get-PhNative { New-FakeNative }
+            Remove-PhLegacySetup | Out-Null
+            Should -Invoke Get-PhNative -Times 1
+        }
+        It 'fails when a task cannot be deleted, before touching sign-in' {
+            Mock Unregister-ScheduledTask { throw 'busy' }
+            { Remove-PhLegacySetup (New-FakeNative) } | Should -Throw '*busy*'
+            Get-RegValue $script:PhWinlogonKey 'AutoAdminLogon' | Should -Be '1'
+        }
     }
 }
 
@@ -988,218 +755,73 @@ Describe 'Invoke-PhMain' {
     BeforeEach {
         Mock Test-PhAdmin { $true }
         Mock Write-Host { }
-        Mock Write-Warning { }
-        Mock Resolve-PhAccount { [pscustomobject]@{ Sid = 'S-1-5-21-1'; Name = "PC\$User" } }
-        Mock Install-PhParsecVdd { Join-Path $TestDrive 'ParsecVDisplay.exe' }
-        Mock Set-PhPasswordLess { }
-        Mock Enable-PhAutoSignIn { }
-        Mock Disable-PhAutoSignIn { }
-        Mock Set-PhAppSettings { $true }
-        Mock Register-PhParsecTask { }
-        Mock Unregister-PhParsecTask { $true }
-        Mock Start-ScheduledTask { }
-        Mock Set-PhHyperVVideo { if ($Enabled) { 'On' } else { 'Off' } }
-        Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 0 } }
-        Mock Save-PhScriptCopy { Join-Path $InstallDir 'Enable-ParsecHeadless.ps1' }
-        Mock Register-PhResolutionTask { }
-        Mock Set-PhSavedResolution { $Resolution }
-        Mock Get-PhSavedResolution { '2560x1440@60' }
-        Mock Invoke-PhApplyResolution { $true }
-        Set-Content (Join-Path $TestDrive 'ParsecVDisplay.exe') 'app'
-        $n = New-FakeNative
-    }
-    It 'saves the resolution, saves the script copy next to the app and registers the resolution task' {
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -Resolution '2560x1440@60' -ResolutionTaskName 'R'
-        Should -Invoke Set-PhSavedResolution -Times 1 -ParameterFilter { $Resolution -eq '2560x1440@60' }
-        Should -Invoke Save-PhScriptCopy -ParameterFilter { $InstallDir -eq $TestDrive.FullName -or $InstallDir -eq "$TestDrive" }
-        Should -Invoke Register-PhResolutionTask -ParameterFilter { $TaskName -eq 'R' -and $ScriptPath -like '*Enable-ParsecHeadless.ps1' -and $UserName -eq 'PC\me' }
-        Should -Invoke Start-ScheduledTask -ParameterFilter { $TaskName -eq 'R' }
-    }
-    It 'starts the resolution task only after the Hyper-V Video adapter is off' {
         $script:order = @()
-        Mock Set-PhHyperVVideo { $script:order += 'video'; 'Off' }
-        Mock Start-ScheduledTask { $script:order += $TaskName }
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -TaskName 'T' -ResolutionTaskName 'R'
-        $script:order | Should -Be @('T', 'video', 'R')
-    }
-    It 'keeps the saved resolution when none is given' {
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $n
-        Should -Invoke Set-PhSavedResolution -Times 0
-        Should -Invoke Register-PhResolutionTask -Times 1
-        Should -Invoke Write-Host -ParameterFilter { "$Object" -like "*sets 2560x1440@60 on the virtual display*" }
-    }
-    It 'registers the resolution task but does not start it when no resolution is saved' {
-        Mock Get-PhSavedResolution { $null }
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -ResolutionTaskName 'R'
-        Should -Invoke Register-PhResolutionTask -Times 1
-        Should -Invoke Start-ScheduledTask -Times 0 -ParameterFilter { $TaskName -eq 'R' }
-        Should -Invoke Write-Host -ParameterFilter { "$Object" -like '*sets the saved resolution*' }
-    }
-    It 'stops before any change for a resolution the driver does not have' {
-        foreach ($bad in '1234x567@60', '1920x1080@75', 'big', '1920x1080') {
-            { Invoke-PhMain -Credential (New-Cred 'me') -Native $n -Resolution $bad } | Should -Throw
-        }
-        Should -Invoke Install-PhParsecVdd -Times 0
-        Should -Invoke Enable-PhAutoSignIn -Times 0
-    }
-    It 'warns but succeeds when the resolution task cannot start now' {
-        Mock Start-ScheduledTask { throw 'not signed in' } -ParameterFilter { $TaskName -eq 'R' }
-        { Invoke-PhMain -Credential (New-Cred 'me') -Native $n -ResolutionTaskName 'R' } | Should -Not -Throw
-        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*resolution task was not started*' }
-    }
-    It 'only sets the resolution with -ApplyResolution, without admin rights or any other change' {
-        Mock Test-PhAdmin { $false }
-        $screen = [pscustomobject]@{ Fake = 1 }
-        Invoke-PhMain -ApplyResolution -Screen $screen
-        Should -Invoke Invoke-PhApplyResolution -Times 1 -ParameterFilter { $Screen.Fake -eq 1 }
-        Should -Invoke Install-PhParsecVdd -Times 0
-        Should -Invoke Register-PhResolutionTask -Times 0
-    }
-    It '-Remove deletes the resolution task too' {
-        Invoke-PhMain -Remove -TaskName 'T' -ResolutionTaskName 'R' -Native $n
-        Should -Invoke Unregister-PhParsecTask -ParameterFilter { $TaskName -eq 'R' }
-        Should -Invoke Write-Host -ParameterFilter { "$Object" -eq "Deleted the task 'R'." }
-    }
-    It 'turns the Hyper-V Video adapter off, after the task is there' {
-        $script:order = @()
-        Mock Register-PhParsecTask { $script:order += 'task' }
-        Mock Set-PhHyperVVideo { $script:order += 'video'; 'Off' }
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $n
-        $script:order | Should -Be @('task', 'video')
-        Should -Invoke Set-PhHyperVVideo -Times 1 -ParameterFilter { -not $Enabled }
-        Should -Invoke Write-Host -ParameterFilter { "$Object" -like 'Turned off the Hyper-V Video adapter*Remote Desktop*' }
-    }
-    It 'says nothing about the adapter on a computer without it' {
-        Mock Set-PhHyperVVideo { $null }
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $n
-        Should -Invoke Write-Host -Times 0 -ParameterFilter { "$Object" -like '*Hyper-V Video*' }
-    }
-    It 'keeps the adapter with -KeepHyperVVideo, and warns that no display is added' {
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -KeepHyperVVideo
-        Should -Invoke Set-PhHyperVVideo -Times 0
-        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*stays on*no virtual display*' }
-    }
-    It 'does not warn with -KeepHyperVVideo when the adapter is already off' {
-        Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 22 } }
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -KeepHyperVVideo
-        Should -Invoke Write-Warning -Times 0
-    }
-    It 'leaves the adapter alone when the password is wrong' {
-        { Invoke-PhMain -Credential (New-Cred 'me') -Native (New-FakeNative $false) } | Should -Throw
-        Should -Invoke Set-PhHyperVVideo -Times 0
-    }
-    It 'turns the adapter back on with -Remove' {
-        Invoke-PhMain -Remove -Native $n
-        Should -Invoke Set-PhHyperVVideo -Times 1 -ParameterFilter { $Enabled }
-        Should -Invoke Write-Host -ParameterFilter { "$Object" -eq 'The Hyper-V Video adapter is on again.' }
-    }
-    It '-Remove says nothing about the adapter without one' {
-        Mock Set-PhHyperVVideo { $null }
-        Invoke-PhMain -Remove -Native $n
-        Should -Invoke Write-Host -Times 0 -ParameterFilter { "$Object" -like '*Hyper-V Video*' }
+        Mock Remove-PhLegacySetup { $script:order += 'legacy'; $false }
+        Mock Install-PhAlwaysConnected { $script:order += 'install'; [pscustomobject]@{ Dir = 'C:\AC' } }
+        Mock Start-PhService { $script:order += 'service' }
+        Mock Set-PhVirtualDisplayPrimary { $script:order += 'primary'; $true }
+        Mock Uninstall-PhAlwaysConnected { $true }
     }
     It 'refuses to run without administrator rights' {
         Mock Test-PhAdmin { $false }
-        { Invoke-PhMain -Credential (New-Cred 'me') -Native $n } | Should -Throw '*elevated*'
-        Should -Invoke Install-PhParsecVdd -Times 0
+        { Invoke-PhMain } | Should -Throw '*elevated*'
+        Should -Invoke Install-PhAlwaysConnected -Times 0
+        { Invoke-PhMain -Remove } | Should -Throw '*elevated*'
+        Should -Invoke Uninstall-PhAlwaysConnected -Times 0
     }
-    It 'does every step for a local account' {
-        Invoke-PhMain -Credential (New-Cred 'me' 'secret') -InstallDir 'C:\x' -TaskName 'T' -Native $n
-        $n.Checked | Should -Be @('me', $env:COMPUTERNAME, 'secret')
-        Should -Invoke Install-PhParsecVdd -ParameterFilter { $InstallDir -eq 'C:\x' }
-        Should -Invoke Set-PhPasswordLess -ParameterFilter { $Value -eq 0 }
-        Should -Invoke Enable-PhAutoSignIn -ParameterFilter { $Account.User -eq 'me' -and $Password -eq 'secret' }
-        Should -Invoke Set-PhAppSettings -ParameterFilter { $Sid -eq 'S-1-5-21-1' }
-        Should -Invoke Register-PhParsecTask -ParameterFilter { $TaskName -eq 'T' -and $UserName -eq 'PC\me' -and $AppExe -like '*ParsecVDisplay.exe' }
-        Should -Invoke Start-ScheduledTask -ParameterFilter { $TaskName -eq 'T' }
+    It 'removes the old setup, installs, starts the service and makes the display the main one, in that order' {
+        Invoke-PhMain
+        $script:order | Should -Be @('legacy', 'install', 'service', 'primary')
     }
-    It 'checks a Microsoft account password without a domain' {
-        Invoke-PhMain -Credential (New-Cred 'me@outlook.com') -Native $n
-        $n.Checked[0] | Should -Be 'me@outlook.com'
-        $n.Checked[1] | Should -BeNullOrEmpty
+    It 'passes the dependency, the native helper and the screen on' {
+        $dep = [pscustomobject]@{ Name = 'x' }; $nat = [pscustomobject]@{ N = 1 }; $scr = [pscustomobject]@{ S = 1 }
+        Invoke-PhMain -Dependency $dep -Native $nat -Screen $scr
+        Should -Invoke Install-PhAlwaysConnected -ParameterFilter { $Dependency.Name -eq 'x' }
+        Should -Invoke Remove-PhLegacySetup -ParameterFilter { $Native.N -eq 1 }
+        Should -Invoke Set-PhVirtualDisplayPrimary -ParameterFilter { $Screen.S -eq 1 }
     }
-    It 'changes nothing when the password is wrong' {
-        $bad = New-FakeNative $false
-        { Invoke-PhMain -Credential (New-Cred 'me') -Native $bad } | Should -Throw '*did not accept the password*'
-        Should -Invoke Install-PhParsecVdd -Times 0
-        Should -Invoke Enable-PhAutoSignIn -Times 0
+    It 'stops when the install fails, before the service' {
+        Mock Install-PhAlwaysConnected { throw 'bad download' }
+        { Invoke-PhMain } | Should -Throw '*bad download*'
+        Should -Invoke Start-PhService -Times 0
     }
-    It 'saves the password unchecked with -SkipCredentialCheck' {
-        $bad = New-FakeNative $false
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $bad -SkipCredentialCheck
-        $bad.Checked | Should -BeNullOrEmpty
-        Should -Invoke Enable-PhAutoSignIn -Times 1
+    It 'succeeds when the display cannot be made the main one (from PowerShell Direct)' {
+        Mock Set-PhVirtualDisplayPrimary { $false }
+        { Invoke-PhMain } | Should -Not -Throw
     }
-    It 'uses the installed app with -SkipInstall' {
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -SkipInstall -InstallDir $TestDrive
-        Should -Invoke Install-PhParsecVdd -Times 0
-        Should -Invoke Register-PhParsecTask -ParameterFilter { $AppExe -eq (Join-Path $TestDrive 'ParsecVDisplay.exe') }
+    It 'uninstalls with -Remove, and changes nothing else' {
+        Invoke-PhMain -Remove
+        Should -Invoke Uninstall-PhAlwaysConnected -Times 1
+        Should -Invoke Write-Host -ParameterFilter { "$Object" -like 'Uninstalled*driver is still installed*' }
+        Should -Invoke Install-PhAlwaysConnected -Times 0
+        Should -Invoke Remove-PhLegacySetup -Times 0
     }
-    It 'fails with -SkipInstall when the app is not there' {
-        { Invoke-PhMain -Credential (New-Cred 'me') -Native $n -SkipInstall -InstallDir (Join-Path $TestDrive 'none') } | Should -Throw '*app was not found*'
-        Should -Invoke Enable-PhAutoSignIn -Times 0
-    }
-    It 'asks for the account when none is given' {
-        Mock Get-Credential { New-Cred 'asked' }
-        Invoke-PhMain -Native $n
-        Should -Invoke Get-Credential -Times 1
-        Should -Invoke Register-PhParsecTask -ParameterFilter { $UserName -eq 'PC\asked' }
-    }
-    It 'stops when the account question is cancelled' {
-        Mock Get-Credential { $null }
-        { Invoke-PhMain -Native $n } | Should -Throw '*No account*'
-    }
-    It 'stops on an unknown account' {
-        Mock Resolve-PhAccount { throw 'was not found' }
-        { Invoke-PhMain -Credential (New-Cred 'ghost') -Native $n } | Should -Throw '*not found*'
-        Should -Invoke Install-PhParsecVdd -Times 0
-    }
-    It 'does not report the app options when they could not be set' {
-        Mock Set-PhAppSettings { $false }
-        Invoke-PhMain -Credential (New-Cred 'me') -Native $n
-        Should -Invoke Write-Host -Times 0 -ParameterFilter { "$Object" -like '*Fallback display*' }
-        Should -Invoke Register-PhParsecTask -Times 1
-    }
-    It 'warns but succeeds when the task cannot start now' {
-        Mock Start-ScheduledTask { throw 'not signed in' }
-        { Invoke-PhMain -Credential (New-Cred 'me') -Native $n } | Should -Not -Throw
-        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*next sign-in*' }
-    }
-    It 'creates the native helper when none is given' {
-        Mock Get-PhNative { New-FakeNative }
-        Invoke-PhMain -Credential (New-Cred 'me')
-        Should -Invoke Get-PhNative -Times 1
-    }
-    It 'undoes everything with -Remove' {
-        Invoke-PhMain -Remove -TaskName 'T' -Native $n
-        Should -Invoke Unregister-PhParsecTask -ParameterFilter { $TaskName -eq 'T' }
-        Should -Invoke Disable-PhAutoSignIn -Times 1
-        Should -Invoke Set-PhPasswordLess -ParameterFilter { $Value -eq 2 }
-        Should -Invoke Install-PhParsecVdd -Times 0
-        Should -Invoke Enable-PhAutoSignIn -Times 0
-    }
-    It '-Remove works when there is no task' {
-        Mock Unregister-PhParsecTask { $false }
-        Invoke-PhMain -Remove -Native $n
-        Should -Invoke Write-Host -Times 0 -ParameterFilter { "$Object" -like 'Deleted the task*' }
-        Should -Invoke Disable-PhAutoSignIn -Times 1
+    It '-Remove says so when it is not installed' {
+        Mock Uninstall-PhAlwaysConnected { $false }
+        Invoke-PhMain -Remove
+        Should -Invoke Write-Host -ParameterFilter { "$Object" -like '*is not installed*' }
     }
 }
 
 Describe 'the script file' {
-    It 'runs Invoke-PhMain with its parameters when started (an empty task name stops it before any change)' {
-        $path = Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1'
-        { & $path -TaskName '' -Remove } | Should -Throw '*TaskName*'
+    BeforeAll { $path = Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1' }
+    It 'runs Invoke-PhMain with its parameters when started (-Remove changes nothing where it is not installed)' {
+        if (Get-PhInstall) { throw 'ParsecVDA - Always Connected is installed on this computer; this test would uninstall it.' }
+        if (Test-PhAdmin) { & $path -Remove 6>&1 | Out-String | Should -BeLike '*is not installed*' }
+        else { { & $path -Remove } | Should -Throw '*elevated*' }
     }
-    It 'knows its own text when dot-sourced' { $script:PhSelf | Should -BeLike '*function Invoke-PhMain*' }
-    It 'its saved copy runs the resolution step without admin rights (in Windows PowerShell 5.1)' {
-        $copy = Save-PhScriptCopy $TestDrive
-        $out = & (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -Command "& '$copy' -ApplyResolution 6>&1 3>&1" 2>&1
-        $LASTEXITCODE | Should -Be 0
-        "$out" | Should -Match 'resolution|virtual display'
+    It 'has only the -Remove parameter' {
+        (Get-Command $path).Parameters.Keys | Where-Object { $_ -notin [Management.Automation.PSCmdlet]::CommonParameters } | Should -Be @('Remove')
     }
     It 'is plain ASCII, so Windows PowerShell 5.1 reads it right without a BOM' {
-        $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1'))
-        @($bytes | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+        @([IO.File]::ReadAllBytes($path) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+    }
+    It 'has no syntax errors' {
+        $errors = $null
+        [void][Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+        $errors.Count | Should -Be 0
+    }
+    It 'pins a SHA-256 that matches the published installer (checked when it is downloaded)' {
+        (Get-PhDependency).Sha256 | Should -Be '76F25589CCA93F8E98C3D0782BB7D4225440CBD996796061895093A060FFD3F3'
     }
 }

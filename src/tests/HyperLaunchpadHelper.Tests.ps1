@@ -1,36 +1,28 @@
-# Tests for what the Hyper Launchpad Helper window uses from Enable-ParsecHeadless.ps1: the latest release, Parsec itself,
-# signatures, versions and the status.
+# Tests for what the Hyper Launchpad Helper window uses from Enable-ParsecHeadless.ps1: Parsec itself, signatures,
+# versions and the status.
 BeforeAll {
     . (Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1')
-
-    function New-Release([string]$Tag = 'v0.46.0', $Assets) {
-        if ($null -eq $Assets) {
-            $Assets = @(
-                [pscustomobject]@{ name = 'ParsecVDisplay-v0.46-setup.exe'; browser_download_url = "https://github.com/nomi-san/parsec-vdd/releases/download/$Tag/ParsecVDisplay-v0.46-setup.exe"; digest = $null },
-                [pscustomobject]@{ name = 'ParsecVDisplay-v0.46-portable.zip'; browser_download_url = "https://github.com/nomi-san/parsec-vdd/releases/download/$Tag/ParsecVDisplay-v0.46-portable.zip"; digest = ('sha256:' + ('ab' * 32)) })
-        }
-        [pscustomobject]@{ tag_name = $Tag; assets = $Assets }
-    }
 
     function New-Sig([string]$Status, [string]$Subject) {
         [pscustomobject]@{ Status = $Status; SignerCertificate = $(if ($Subject) { [pscustomobject]@{ Subject = $Subject } }) }
     }
 
     function New-Status([hashtable]$Over = @{}) {
-        $s = [ordered]@{ VddVersion = [version]'0.45.1'; Driver = $true; Parsec = 'C:\Program Files\Parsec\parsecd.exe'; Task = $true; AutoSignIn = $true; User = 'PC\me'; Headless = $true }
+        $s = [ordered]@{ Parsec = 'C:\Program Files\Parsec\parsecd.exe'; Version = [version]'1.4.1'; Service = 'Running'; Driver = $true
+            Display = [pscustomobject]@{ Width = 1920; Height = 1080; Hz = 60; Primary = $true }; HyperVVideo = 'On'; Legacy = $false }
         foreach ($k in $Over.Keys) { $s[$k] = $Over[$k] }
         [pscustomobject]$s
     }
 }
 
 Describe 'ConvertTo-PhVersion' {
-    It 'reads a dotted version' { ConvertTo-PhVersion '0.45.1' | Should -Be ([version]'0.45.1') }
+    It 'reads a dotted version' { ConvertTo-PhVersion '1.4.1' | Should -Be ([version]'1.4.1') }
     It 'drops a leading v or V' {
         ConvertTo-PhVersion 'v0.46' | Should -Be ([version]'0.46')
         ConvertTo-PhVersion 'V1.2.3.4' | Should -Be ([version]'1.2.3.4')
     }
     It 'reads a single number as N.0' { ConvertTo-PhVersion '3' | Should -Be ([version]'3.0') }
-    It 'ignores spaces and a new line (as in the .version file)' { ConvertTo-PhVersion "  0.45.1`r`n" | Should -Be ([version]'0.45.1') }
+    It 'ignores spaces and a new line' { ConvertTo-PhVersion "  1.4.1`r`n" | Should -Be ([version]'1.4.1') }
     It 'returns nothing for text that is not a version' {
         foreach ($bad in '', $null, 'latest', '1.x', 'v', '1..2', '-1.0') { ConvertTo-PhVersion $bad | Should -BeNullOrEmpty }
     }
@@ -44,34 +36,6 @@ Describe 'ConvertTo-PhVersion' {
             "$va" | Should -Be ($a -join '.')
         }
     }
-}
-
-Describe 'Get-PhInstalledVersion' {
-    BeforeEach {
-        $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory $dir | Out-Null
-    }
-    It 'reads the version file next to the app' {
-        Set-Content (Join-Path $dir 'ParsecVDisplay.exe') 'app'; Set-Content (Join-Path $dir '.version') '0.45.1'
-        Get-PhInstalledVersion $dir | Should -Be ([version]'0.45.1')
-    }
-    It 'uses the app name of the given dependency' {
-        Set-Content (Join-Path $dir 'Other.exe') 'app'; Set-Content (Join-Path $dir '.version') '2'
-        Get-PhInstalledVersion $dir ([pscustomobject]@{ AppExe = 'Other.exe' }) | Should -Be ([version]'2.0')
-    }
-    It 'returns nothing without the app' {
-        Set-Content (Join-Path $dir '.version') '0.45.1'
-        Get-PhInstalledVersion $dir | Should -BeNullOrEmpty
-    }
-    It 'returns nothing without the version file' {
-        Set-Content (Join-Path $dir 'ParsecVDisplay.exe') 'app'
-        Get-PhInstalledVersion $dir | Should -BeNullOrEmpty
-    }
-    It 'returns nothing for a broken version file' {
-        Set-Content (Join-Path $dir 'ParsecVDisplay.exe') 'app'; Set-Content (Join-Path $dir '.version') 'garbage'
-        Get-PhInstalledVersion $dir | Should -BeNullOrEmpty
-    }
-    It 'returns nothing for a folder that does not exist' { Get-PhInstalledVersion (Join-Path $TestDrive 'none') | Should -BeNullOrEmpty }
 }
 
 Describe 'Get-PhSubjectOrganization' {
@@ -108,7 +72,7 @@ Describe 'Test-PhParsecSignature' {
     BeforeAll {
         $file = Join-Path $TestDrive 'setup.exe'; Set-Content $file 'x'
     }
-    It 'accepts a valid Parsec Cloud signature (the driver setup)' {
+    It 'accepts a valid Parsec Cloud signature' {
         Mock Get-AuthenticodeSignature { New-Sig 'Valid' 'CN="Parsec Cloud, Inc.", O="Parsec Cloud, Inc.", C=US' }
         Test-PhParsecSignature $file | Should -BeTrue
     }
@@ -143,78 +107,6 @@ Describe 'Test-PhParsecSignature' {
     It 'refuses a real unsigned file and a real file signed by someone else' {
         Test-PhParsecSignature $file | Should -BeFalse
         Test-PhParsecSignature (Join-Path $env:windir 'System32\reg.exe') | Should -BeFalse
-    }
-}
-
-Describe 'Get-PhLatestDependency' {
-    It 'builds a dependency from the latest release' {
-        Mock Invoke-RestMethod { New-Release }
-        $d = Get-PhLatestDependency
-        $d.Version | Should -Be '0.46.0'
-        $d.Url | Should -Be 'https://github.com/nomi-san/parsec-vdd/releases/download/v0.46.0/ParsecVDisplay-v0.46-portable.zip'
-        $d.FileName | Should -Be 'ParsecVDisplay-v0.46-portable.zip'
-        $d.Sha256 | Should -Be ('AB' * 32)
-        $d.DriverSetup | Should -BeNullOrEmpty
-        $d.AppExe | Should -Be 'ParsecVDisplay.exe'
-    }
-    It 'asks the GitHub API for the latest release' {
-        Mock Invoke-RestMethod { New-Release }
-        Get-PhLatestDependency | Out-Null
-        Should -Invoke Invoke-RestMethod -ParameterFilter { $Uri -eq 'https://api.github.com/repos/nomi-san/parsec-vdd/releases/latest' -and $Headers['User-Agent'] }
-    }
-    It 'has no SHA-256 when GitHub publishes none or a malformed one' {
-        foreach ($digest in $null, '', 'md5:abc', 'sha256:xyz') {
-            $script:assets = @([pscustomobject]@{ name = 'a-portable.zip'; browser_download_url = 'https://github.com/nomi-san/parsec-vdd/releases/download/v1/a-portable.zip'; digest = $digest })
-            Mock Invoke-RestMethod { New-Release 'v1' $script:assets }
-            (Get-PhLatestDependency).Sha256 | Should -BeNullOrEmpty
-        }
-    }
-    It 'fails when the release has no portable zip' {
-        Mock Invoke-RestMethod { New-Release 'v1' @([pscustomobject]@{ name = 'setup.exe'; browser_download_url = 'https://github.com/nomi-san/parsec-vdd/releases/download/v1/setup.exe' }) }
-        { Get-PhLatestDependency } | Should -Throw '*no portable zip*'
-    }
-    It 'fails when the release has no files at all' {
-        Mock Invoke-RestMethod { [pscustomobject]@{ tag_name = 'v1'; assets = @() } }
-        { Get-PhLatestDependency } | Should -Throw '*no portable zip*'
-    }
-    It 'refuses a download outside the repository releases' {
-        foreach ($url in 'https://evil.example/x-portable.zip', 'http://github.com/nomi-san/parsec-vdd/releases/download/v1/x-portable.zip', 'https://github.com/someone/parsec-vdd/releases/download/v1/x-portable.zip') {
-            $script:assets = @([pscustomobject]@{ name = 'x-portable.zip'; browser_download_url = $url })
-            Mock Invoke-RestMethod { New-Release 'v1' $script:assets }
-            { Get-PhLatestDependency } | Should -Throw '*somewhere unexpected*'
-        }
-    }
-    It 'refuses a tag that is not a version' {
-        Mock Invoke-RestMethod { New-Release 'nightly' }
-        { Get-PhLatestDependency } | Should -Throw '*not a version*'
-    }
-    It 'passes a network error on' {
-        Mock Invoke-RestMethod { throw 'rate limited' }
-        { Get-PhLatestDependency } | Should -Throw '*rate limited*'
-    }
-}
-
-Describe 'Find-PhDriverSetup' {
-    BeforeEach {
-        $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-        New-Item -ItemType Directory $dir | Out-Null
-    }
-    It 'uses the name the dependency gives' { Find-PhDriverSetup $dir ([pscustomobject]@{ DriverSetup = 'x.exe' }) | Should -Be (Join-Path $dir 'x.exe') }
-    It 'finds the only driver setup' {
-        Set-Content (Join-Path $dir 'parsec-vdd-0.45.0.0.exe') 'd'
-        Find-PhDriverSetup $dir ([pscustomobject]@{ DriverSetup = $null }) | Should -Be (Join-Path $dir 'parsec-vdd-0.45.0.0.exe')
-    }
-    It 'picks the newest of several by version, not by name' {
-        foreach ($v in '0.9.0.0', '0.45.0.0', '0.10.0.0') { Set-Content (Join-Path $dir "parsec-vdd-$v.exe") 'd' }
-        Find-PhDriverSetup $dir ([pscustomobject]@{ DriverSetup = '' }) | Should -Be (Join-Path $dir 'parsec-vdd-0.45.0.0.exe')
-    }
-    It 'ignores other programs' {
-        Set-Content (Join-Path $dir 'ParsecVDisplay.exe') 'a'
-        Find-PhDriverSetup $dir ([pscustomobject]@{}) | Should -Be (Join-Path $dir 'parsec-vdd-*.exe')
-    }
-    It 'returns a path that does not exist when there is none' {
-        $p = Find-PhDriverSetup (Join-Path $TestDrive 'none') ([pscustomobject]@{})
-        Test-Path -LiteralPath $p | Should -BeFalse
     }
 }
 
@@ -295,119 +187,78 @@ Describe 'Install-PhParsecClient' {
 
 Describe 'Get-PhStatus' {
     BeforeEach {
-        $script:PhWinlogonKey = 'TestRegistry:\Winlogon'
-        New-Item -Path $script:PhWinlogonKey -Force | Out-Null
-        Mock Get-PhInstalledVersion { [version]'0.45.1' }
+        Mock Get-PhInstall { [pscustomobject]@{ Version = [version]'1.4.1'; Dir = 'C:\x'; Uninstaller = 'C:\x\unins000.exe' } }
+        Mock Get-PhServiceState { 'Running' }
         Mock Test-PhDriverInstalled { $true }
         Mock Get-PhParsecClientPath { 'C:\Program Files\Parsec\parsecd.exe' }
-        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName } }
-        Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 22 } }
-        Mock Get-PhVirtualDisplay { [pscustomobject]@{ Device = '\\.\DISPLAY2'; Width = 2560; Height = 1440; Hz = 60 } }
-        Mock Get-PhSavedResolution { '2560x1440@60' }
+        Mock Get-PhVirtualDisplay { [pscustomobject]@{ Device = '\\.\DISPLAY2'; Width = 2560; Height = 1440; Hz = 60; Primary = $true } }
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 0 } }
+        Mock Get-PhLegacyTasks { @() }
     }
-    It 'reports the mode of the virtual display and the saved resolution' {
+    It 'reports everything set up' {
         $s = Get-PhStatus
-        $s.Display | Should -Be '2560x1440@60'
-        $s.Resolution | Should -Be '2560x1440@60'
+        $s.Parsec | Should -BeLike '*parsecd.exe'; $s.Version | Should -Be ([version]'1.4.1'); $s.Service | Should -Be 'Running'
+        $s.Driver | Should -BeTrue; $s.Display.Width | Should -Be 2560; $s.HyperVVideo | Should -Be 'On'; $s.Legacy | Should -BeFalse
     }
-    It 'reports no virtual display when there is none or it cannot be read' {
-        Mock Get-PhVirtualDisplay { }
-        (Get-PhStatus).Display | Should -BeNullOrEmpty
+    It 'reports nothing set up' {
+        Mock Get-PhInstall { }; Mock Get-PhServiceState { }; Mock Test-PhDriverInstalled { $false }; Mock Get-PhParsecClientPath { }
+        Mock Get-PhVirtualDisplay { }; Mock Get-PhHyperVVideo { }
+        $s = Get-PhStatus
+        $s.Version | Should -BeNullOrEmpty; $s.Service | Should -BeNullOrEmpty; $s.Driver | Should -BeFalse
+        $s.Display | Should -BeNullOrEmpty; $s.HyperVVideo | Should -BeNullOrEmpty; $s.Parsec | Should -BeNullOrEmpty
+    }
+    It 'reports no display when it cannot be read' {
         Mock Get-PhVirtualDisplay { throw 'no access' }
         (Get-PhStatus).Display | Should -BeNullOrEmpty
     }
-    It 'reports the state of the Hyper-V Video adapter' {
-        (Get-PhStatus).HyperVVideo | Should -Be 'Off'
-        Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 0 } }
-        (Get-PhStatus).HyperVVideo | Should -Be 'On'
-        Mock Get-PhHyperVVideo { }
-        (Get-PhStatus).HyperVVideo | Should -BeNullOrEmpty
+    It 'reports the old setup when its tasks are there' {
+        Mock Get-PhLegacyTasks { @('Parsec VDD (headless)') }
+        (Get-PhStatus).Legacy | Should -BeTrue
     }
-    It 'is headless when the task is there and auto sign-in is on' {
-        New-ItemProperty $script:PhWinlogonKey -Name AutoAdminLogon -Value '1' | Out-Null
-        New-ItemProperty $script:PhWinlogonKey -Name DefaultUserName -Value 'me' | Out-Null
-        New-ItemProperty $script:PhWinlogonKey -Name DefaultDomainName -Value 'PC' | Out-Null
-        $s = Get-PhStatus 'C:\x' 'T'
-        $s.Headless | Should -BeTrue; $s.User | Should -Be 'PC\me'
-        $s.VddVersion | Should -Be ([version]'0.45.1'); $s.Driver | Should -BeTrue; $s.Parsec | Should -BeLike '*parsecd.exe'
-        Should -Invoke Get-ScheduledTask -ParameterFilter { $TaskName -eq 'T' }
-        Should -Invoke Get-PhInstalledVersion -ParameterFilter { $InstallDir -eq 'C:\x' }
-    }
-    It 'is not headless without the task' {
-        Mock Get-ScheduledTask { }
-        New-ItemProperty $script:PhWinlogonKey -Name AutoAdminLogon -Value '1' | Out-Null
+    It 'reports a stopped service and Hyper-V Video that is off' {
+        Mock Get-PhServiceState { 'Stopped' }
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 22 } }
         $s = Get-PhStatus
-        $s.Headless | Should -BeFalse; $s.Task | Should -BeFalse; $s.AutoSignIn | Should -BeTrue
-    }
-    It 'is not headless when auto sign-in is off, and names no user' {
-        New-ItemProperty $script:PhWinlogonKey -Name AutoAdminLogon -Value '0' | Out-Null
-        New-ItemProperty $script:PhWinlogonKey -Name DefaultUserName -Value 'me' | Out-Null
-        $s = Get-PhStatus
-        $s.Headless | Should -BeFalse; $s.AutoSignIn | Should -BeFalse; $s.User | Should -BeNullOrEmpty
-    }
-    It 'shows a user without a domain' {
-        New-ItemProperty $script:PhWinlogonKey -Name AutoAdminLogon -Value '1' | Out-Null
-        New-ItemProperty $script:PhWinlogonKey -Name DefaultUserName -Value 'me' | Out-Null
-        (Get-PhStatus).User | Should -Be 'me'
-    }
-    It 'uses the default folder and task name' {
-        Get-PhStatus | Out-Null
-        Should -Invoke Get-ScheduledTask -ParameterFilter { $TaskName -eq 'Parsec VDD (headless)' }
-        Should -Invoke Get-PhInstalledVersion -ParameterFilter { $InstallDir -eq (Join-Path $env:ProgramFiles 'ParsecVDisplay') }
-    }
-    It 'works when nothing is set up and the Winlogon key cannot be read' {
-        $script:PhWinlogonKey = 'TestRegistry:\Missing'
-        Mock Get-ScheduledTask { }
-        Mock Get-PhInstalledVersion { $null }
-        Mock Test-PhDriverInstalled { $false }
-        Mock Get-PhParsecClientPath { $null }
-        $s = Get-PhStatus
-        $s.Headless | Should -BeFalse; $s.VddVersion | Should -BeNullOrEmpty; $s.Driver | Should -BeFalse; $s.Parsec | Should -BeNullOrEmpty
+        $s.Service | Should -Be 'Stopped'; $s.HyperVVideo | Should -Be 'Off'
     }
 }
 
 Describe 'Format-PhStatus' {
     It 'describes everything set up' {
         $t = Format-PhStatus (New-Status)
-        $t.Vdd | Should -Be 'Version 0.45.1 installed, driver ready'
         $t.Parsec | Should -Be 'Installed'
-        $t.Headless | Should -Be 'On: signs in PC\me and keeps the app running'
+        $t.VirtualDisplay | Should -Be 'On: ParsecVDA - Always Connected 1.4.1 is running'
+        $t.Display | Should -Be 'Virtual display 1920x1080@60 (main), Hyper-V Video on'
     }
     It 'describes nothing set up' {
-        $t = Format-PhStatus (New-Status @{ VddVersion = $null; Driver = $false; Parsec = $null; Task = $false; AutoSignIn = $false; User = $null; Headless = $false })
-        $t.Vdd | Should -Be 'App not installed, no driver'
+        $t = Format-PhStatus (New-Status @{ Parsec = $null; Version = $null; Service = $null; Driver = $false; Display = $null; HyperVVideo = $null })
         $t.Parsec | Should -Be 'Not installed'
-        $t.Headless | Should -Be 'Off'
+        $t.VirtualDisplay | Should -Be 'Off'
+        $t.Display | Should -Be 'No virtual display, no driver'
     }
-    It 'tells the app and the driver apart' {
-        (Format-PhStatus (New-Status @{ Driver = $false })).Vdd | Should -Be 'Version 0.45.1 installed, no driver'
-        (Format-PhStatus (New-Status @{ VddVersion = $null })).Vdd | Should -Be 'App not installed, driver ready'
+    It 'says when the service is not running or missing' {
+        (Format-PhStatus (New-Status @{ Service = 'Stopped' })).VirtualDisplay | Should -Be 'Off: ParsecVDA - Always Connected is installed, but its service is stopped'
+        (Format-PhStatus (New-Status @{ Service = $null })).VirtualDisplay | Should -Be 'Off: ParsecVDA - Always Connected is installed, but its service is missing'
     }
-    It 'says what is missing when headless mode is only partly there' {
-        (Format-PhStatus (New-Status @{ Task = $false; Headless = $false })).Headless | Should -BeLike 'Off (auto sign-in is on, but the task is missing)'
-        (Format-PhStatus (New-Status @{ AutoSignIn = $false; Headless = $false })).Headless | Should -BeLike 'Off (the task is there, but auto sign-in is off)'
+    It 'leaves out a version it does not know' { (Format-PhStatus (New-Status @{ Version = $null })).VirtualDisplay | Should -Be 'On: ParsecVDA - Always Connected is running' }
+    It 'mentions the old setup when it is still there' {
+        (Format-PhStatus (New-Status @{ Legacy = $true; Service = $null; Version = $null })).VirtualDisplay | Should -Be 'Off (the old auto sign-in setup is still there)'
     }
-    It 'describes the virtual display and the Hyper-V Video adapter' {
-        (Format-PhStatus (New-Status @{ Display = '2560x1440@60'; HyperVVideo = 'Off' })).Display | Should -Be 'Virtual display 2560x1440@60, Hyper-V Video off'
-        (Format-PhStatus (New-Status @{ Display = $null; HyperVVideo = 'On' })).Display | Should -Be 'No virtual display, Hyper-V Video on'
+    It 'says when the virtual display is not the main display' {
+        $d = [pscustomobject]@{ Width = 3840; Height = 2160; Hz = 144; Primary = $false }
+        (Format-PhStatus (New-Status @{ Display = $d; HyperVVideo = 'Off' })).Display | Should -Be 'Virtual display 3840x2160@144 (not the main display), Hyper-V Video off'
     }
-    It 'leaves out the Hyper-V Video adapter when there is none' {
-        (Format-PhStatus (New-Status @{ Display = '1920x1080@60'; HyperVVideo = $null })).Display | Should -Be 'Virtual display 1920x1080@60'
-        (Format-PhStatus (New-Status)).Display | Should -Be 'No virtual display'
+    It 'describes a driver without a display, and no Hyper-V Video' {
+        (Format-PhStatus (New-Status @{ Display = $null; HyperVVideo = $null })).Display | Should -Be 'No virtual display, driver ready'
+        (Format-PhStatus (New-Status @{ HyperVVideo = 'Weird' })).Display | Should -Be 'Virtual display 1920x1080@60 (main)'
     }
-    It 'shows both a virtual display and an adapter that is on' {
-        (Format-PhStatus (New-Status @{ Display = '3840x2160@144'; HyperVVideo = 'On' })).Display | Should -Be 'Virtual display 3840x2160@144, Hyper-V Video on'
-    }
-    It 'treats an unknown adapter state as no adapter' {
-        (Format-PhStatus (New-Status @{ HyperVVideo = 'Weird' })).Display | Should -Be 'No virtual display'
-    }
-    It 'names no user when it is not known' { (Format-PhStatus (New-Status @{ User = $null })).Headless | Should -Be 'On: signs in the saved user and keeps the app running' }
-    It 'starts with On only when headless mode is on (the window sets the switch from it)' {
+    It 'property: VirtualDisplay starts with On exactly when the service runs (the window sets the switch from it)' {
         $rng = New-Object Random 3
+        $states = @('Running', 'Stopped', 'Paused', 'StartPending', $null)
         for ($i = 0; $i -lt 100; $i++) {
-            $task = $rng.Next(2) -eq 1; $auto = $rng.Next(2) -eq 1
-            $t = Format-PhStatus (New-Status @{ Task = $task; AutoSignIn = $auto; Headless = ($task -and $auto) })
-            $t.Headless.StartsWith('On') | Should -Be ($task -and $auto)
+            $state = $states[$rng.Next($states.Count)]
+            $t = Format-PhStatus (New-Status @{ Service = $state; Legacy = [bool]$rng.Next(2); Version = $(if ($rng.Next(2)) { [version]'1.4.1' }) })
+            $t.VirtualDisplay.StartsWith('On') | Should -Be ($state -eq 'Running')
         }
     }
 }
