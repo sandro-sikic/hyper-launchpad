@@ -35,6 +35,12 @@ if ($RemoveCertificate -and (Test-Path -LiteralPath (Join-Path $InstallDir 'src\
     $n = Remove-HvmSigningCert
     Write-Host "Removed $n signing certificate(s)."
 }
+# The "Run at startup" task (Settings), when it starts the copy being removed
+$task = Get-ScheduledTask -TaskName 'Hyper-V Manager' -ErrorAction SilentlyContinue
+if ($task -and @($task.Actions | Where-Object { "$($_.Execute) $($_.Arguments)".IndexOf($InstallDir, [StringComparison]::OrdinalIgnoreCase) -ge 0 })) {
+    Unregister-ScheduledTask -TaskName 'Hyper-V Manager' -Confirm:$false
+    Write-Host 'Removed the Run at startup task.'
+}
 $link = Join-Path $ShortcutDir 'Hyper-V Manager.lnk'
 if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force; Write-Host "Removed $link" }
 if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force; Write-Host "Removed $InstallDir" }
