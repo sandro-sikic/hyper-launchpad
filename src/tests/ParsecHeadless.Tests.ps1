@@ -118,8 +118,8 @@ Describe 'Get-PhNative' {
 
 Describe 'Split-PhUserName' {
     It 'makes a bare name an account of this computer' {
-        $a = Split-PhUserName 'sandro' 'PC1'
-        $a.Domain | Should -Be 'PC1'; $a.User | Should -Be 'sandro'
+        $a = Split-PhUserName 'alice' 'PC1'
+        $a.Domain | Should -Be 'PC1'; $a.User | Should -Be 'alice'
     }
     It 'reads .\user as this computer' { (Split-PhUserName '.\me' 'PC1').Domain | Should -Be 'PC1' }
     It 'keeps DOMAIN\user' {
