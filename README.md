@@ -106,8 +106,9 @@ user is signed in ("Headless before user login" in its README). `src\guest\Enabl
 that. Run it **inside the VM**, from an elevated PowerShell:
 
 ```powershell
-.\Enable-ParsecHeadless.ps1                      # asks for the account to sign in automatically
-.\Enable-ParsecHeadless.ps1 -Remove              # undo it (the app and the driver stay installed)
+.\Enable-ParsecHeadless.ps1                                # asks for the account to sign in automatically
+.\Enable-ParsecHeadless.ps1 -Resolution 2560x1440@60       # also sets the resolution of the virtual display
+.\Enable-ParsecHeadless.ps1 -Remove                        # undo it (the app and the driver stay installed)
 ```
 
 It:
@@ -117,7 +118,24 @@ It:
 3. turns on auto sign-in for the account; the password is kept as an LSA secret, as Sysinternals Autologon does, not in
    plain text in the registry;
 4. registers the Task Scheduler task *Parsec VDD (headless)*. It starts the app in the tray when that user signs in, and
-   starts it again within a minute if it stops. It also turns on the app's *Fallback display* and *Keep screen on*.
+   starts it again within a minute if it stops. It also turns on the app's *Fallback display* and *Keep screen on*;
+5. turns off the **Microsoft Hyper-V Video** adapter inside Windows. The app's *Fallback display* only adds a virtual
+   display when Windows has no monitor at all, and the Hyper-V monitor always counts as one, so without this step no
+   virtual display is ever added. With it off, the Parsec virtual display is the only monitor from sign-in on, whether
+   or not anybody connects, and Parsec finds it ready;
+6. saves the resolution given with `-Resolution` (one of the driver's built-in modes, `WIDTHxHEIGHT@HZ`, e.g.
+   `1920x1080@60` or `3840x2160@144`) and registers the task *Parsec VDD (resolution)*. At each sign-in it runs a copy
+   of the script saved next to the app with `-ApplyResolution`: it waits for the virtual display and sets that mode.
+   Without `-Resolution`, a resolution saved before is kept (it is in `HKLM\SOFTWARE\HyperLaunchpad\ParsecVdd`).
+
+**What still works with Hyper-V Video off:** Remote Desktop (Hyper Launchpad's Connect button) and Hyper-V Enhanced
+Session bring their own display and are not affected. Only the basic Hyper-V console (VMConnect without Enhanced
+Session) stays black once Windows has started; the boot screen still shows. Use `-KeepHyperVVideo` to leave the adapter
+on (then no virtual display is added by itself). `-Remove` turns it back on. If Windows cannot be reached any other
+way, turn it back on from the host:
+`Invoke-Command -VMName <vm> -Credential (Get-Credential) { Get-PnpDevice -FriendlyName 'Microsoft Hyper-V Video' | Enable-PnpDevice -Confirm:$false }`.
+
+Keep Parsec's *Privacy Mode* off: Parsec VDD does not work with it (see the Parsec VDD README).
 
 From the host it can also run through PowerShell Direct:
 `Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1 -ArgumentList (Get-Credential)`.
@@ -133,7 +151,11 @@ and run the .bat file there. It asks for administrator rights itself.
 - **Parsec VDD > Download and install:** installs the newest Parsec VDD release from GitHub. It uses the SHA-256 that GitHub
   publishes when there is one. A newer copy that is already installed is never replaced by an older one.
 - **Headless mode switch:** on runs the steps above and asks for the account to sign in automatically; off undoes them.
-  Each card shows what is installed and set up, and a log at the bottom shows each step.
+- **Resolution and Hz lists:** the resolutions and refresh rates the Parsec VDD driver has. Turning headless mode on uses
+  the chosen one. While it is on, a new choice is saved and set on the virtual display in the background.
+
+Each card shows what is installed and set up (the headless card also shows the virtual display's current mode and
+whether Hyper-V Video is on), and a log at the bottom shows each step.
 Auto sign-in means anyone who can open the VM's console gets that user's desktop. On a Hyper-V host, only the host's
 administrators can open it.
 
