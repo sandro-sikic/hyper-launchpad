@@ -846,7 +846,7 @@ function Add-MainTextRow($Dialog, [string]$Caption, [string]$Text, [int]$Y) {
 function Add-MainParsecRow($Dialog, [string]$PeerId, [ref]$Y) {
     $T = $script:MT
     $box = Add-MainTextRow $Dialog 'Parsec peer ID (optional)' $PeerId $Y.Value
-    $note = 'Used by the red Parsec button. The peer ID of the Parsec host, for example from parsec.app or the host''s Parsec log. Empty: the button only opens Parsec.'
+    $note = 'The red Parsec button is shown only when this is set. The peer ID of the Parsec host, for example from parsec.app or the host''s Parsec log.'
     $Dialog.Controls.Add((New-UiLabel $note $script:MDlg.X ($Y.Value + 62) $script:MDlg.W 50 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
     $Y.Value += 118
     $box

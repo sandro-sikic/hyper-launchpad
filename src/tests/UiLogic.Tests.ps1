@@ -241,46 +241,73 @@ Describe 'Get-UiRowActions' {
         (Get-Row $a 'ssh').Enabled | Should -BeFalse
         (Get-Row $a 'off').Enabled | Should -BeFalse
     }
-    It 'gives a saved connection Connect, Parsec, SSH and Edit, all enabled' {
+    It 'gives a saved connection Connect, SSH and Edit, all enabled' {
         $a = @(Get-UiRowActions ([pscustomobject]@{ Kind = 'rdp' }))
+        $a.Key | Should -Be @('connect', 'ssh', 'edit')
+        ($a | Where-Object { -not $_.Enabled }).Count | Should -Be 0
+    }
+    It 'gives a saved connection with a Parsec peer ID Connect, Parsec, SSH and Edit, all enabled' {
+        $a = @(Get-UiRowActions ([pscustomobject]@{ Kind = 'rdp'; ParsecPeerId = 'Abc123' }))
         $a.Key | Should -Be @('connect', 'parsec', 'ssh', 'edit')
         ($a | Where-Object { -not $_.Enabled }).Count | Should -Be 0
     }
 }
 
 Describe 'Get-UiRowActions: the Parsec button' {
-    It 'puts Parsec right after Connect on a running VM, enabled' {
-        $a = @(Get-UiRowActions (New-HvItem @{ State = 'Running' }))
+    It 'puts Parsec right after Connect on a running VM with a peer ID, enabled' {
+        $a = @(Get-UiRowActions (New-HvItem @{ State = 'Running'; ParsecPeerId = 'Abc123' }))
         $a.Key | Should -Be @('on', 'parsec', 'ssh', 'off', 'edit')
         (Get-Row $a 'parsec').Text | Should -Be 'Parsec'
         (Get-Row $a 'parsec').Enabled | Should -BeTrue
     }
-    It 'has no Parsec button on a VM that is not running' -ForEach @(@{ S = 'Off' }, @{ S = 'Saved' }, @{ S = 'Paused' }, @{ S = 'Starting' }, @{ S = 'Stopping' }) {
-        $a = @(Get-UiRowActions (New-HvItem @{ State = $S }))
+    It 'has no Parsec button on a running VM without a peer ID' -ForEach @(@{ P = '' }, @{ P = $null }) {
+        $a = @(Get-UiRowActions (New-HvItem @{ State = 'Running'; ParsecPeerId = $P }))
+        $a.Key | Should -Be @('on', 'ssh', 'off', 'edit')
+    }
+    It 'has no Parsec button on a running VM whose item has no peer ID property at all' {
+        @(Get-UiRowActions (New-HvItem @{ State = 'Running' })).Key | Should -Not -Contain 'parsec'
+    }
+    It 'has no Parsec button on a saved connection without a peer ID' -ForEach @(@{ P = '' }, @{ P = $null }) {
+        @(Get-UiRowActions ([pscustomobject]@{ Kind = 'rdp'; ParsecPeerId = $P })).Key | Should -Be @('connect', 'ssh', 'edit')
+    }
+    It 'has no Parsec button on a VM that is not running, even with a peer ID' -ForEach @(@{ S = 'Off' }, @{ S = 'Saved' }, @{ S = 'Paused' }, @{ S = 'Starting' }, @{ S = 'Stopping' }) {
+        $a = @(Get-UiRowActions (New-HvItem @{ State = $S; ParsecPeerId = 'Abc123' }))
         $a.Key | Should -Not -Contain 'parsec'
         $a.Key | Should -Be @('on', 'ssh', 'off', 'edit')
     }
     It 'disables Parsec while the VM is being stopped' {
-        (Get-Row @(Get-UiRowActions (New-HvItem @{ State = 'Running'; Busy = $true; BusyOff = $true })) 'parsec').Enabled | Should -BeFalse
+        (Get-Row @(Get-UiRowActions (New-HvItem @{ State = 'Running'; ParsecPeerId = 'x'; Busy = $true; BusyOff = $true })) 'parsec').Enabled | Should -BeFalse
     }
     It 'keeps Parsec usable while Connect or SSH is busy' {
-        (Get-Row @(Get-UiRowActions (New-HvItem @{ State = 'Running'; Busy = $true; BusyOn = $true })) 'parsec').Enabled | Should -BeTrue
-        (Get-Row @(Get-UiRowActions (New-HvItem @{ State = 'Running'; Busy = $true; BusySsh = $true })) 'parsec').Enabled | Should -BeTrue
+        (Get-Row @(Get-UiRowActions (New-HvItem @{ State = 'Running'; ParsecPeerId = 'x'; Busy = $true; BusyOn = $true })) 'parsec').Enabled | Should -BeTrue
+        (Get-Row @(Get-UiRowActions (New-HvItem @{ State = 'Running'; ParsecPeerId = 'x'; Busy = $true; BusySsh = $true })) 'parsec').Enabled | Should -BeTrue
     }
-    It 'puts Parsec second on a saved connection, whether it is online, offline or not checked' -ForEach @(@{ O = $true }, @{ O = $false }, @{ O = $null }) {
-        $a = @(Get-UiRowActions ([pscustomobject]@{ Kind = 'rdp'; Online = $O }))
+    It 'puts Parsec second on a saved connection with a peer ID, whether it is online, offline or not checked' -ForEach @(@{ O = $true }, @{ O = $false }, @{ O = $null }) {
+        $a = @(Get-UiRowActions ([pscustomobject]@{ Kind = 'rdp'; Online = $O; ParsecPeerId = 'Abc123' }))
         $a[1].Key | Should -Be 'parsec'
         $a[1].Enabled | Should -BeTrue
     }
-    It 'has Parsec exactly when the VM runs, always second and never an empty entry (property, 60 seeds)' -ForEach (1..60 | ForEach-Object { @{ Seed = $_ } }) {
+    It 'gives a connection Parsec exactly when it has a peer ID (property, 40 seeds)' -ForEach (1..40 | ForEach-Object { @{ Seed = $_ } }) {
+        $r = [System.Random]::new($Seed)
+        $peers = '', $null, 'a', 'Abc123', ('Z' * 64)
+        $peer = $peers[$r.Next($peers.Count)]
+        $online = @($true, $false, $null)[$r.Next(3)]
+        $a = @(Get-UiRowActions ([pscustomobject]@{ Kind = 'rdp'; ParsecPeerId = $peer; Online = $online }))
+        @($a | Where-Object { $null -eq $_ }).Count | Should -Be 0 -Because "seed $Seed"
+        ($a.Key -contains 'parsec') | Should -Be ([bool]$peer) -Because "seed $Seed"
+        $a[0].Key | Should -Be 'connect' -Because "seed $Seed"
+        $a[-1].Key | Should -Be 'edit' -Because "seed $Seed"
+    }
+    It 'has Parsec exactly when the VM runs and has a peer ID, always second and never an empty entry (property, 60 seeds)' -ForEach (1..60 | ForEach-Object { @{ Seed = $_ } }) {
         $r = [System.Random]::new($Seed)
         $states = 'Off', 'Saved', 'Paused', 'Running', 'Starting', 'Stopping', 'Saving', 'Resuming'
-        $item = New-HvItem @{ State = $states[$r.Next($states.Count)]; BusyOn = ($r.Next(2) -eq 1); BusySsh = ($r.Next(2) -eq 1); BusyOff = ($r.Next(2) -eq 1) }
+        $peer = @('', $null, 'Abc123', 'x')[$r.Next(4)]
+        $item = New-HvItem @{ State = $states[$r.Next($states.Count)]; ParsecPeerId = $peer; BusyOn = ($r.Next(2) -eq 1); BusySsh = ($r.Next(2) -eq 1); BusyOff = ($r.Next(2) -eq 1) }
         $item.Busy = $item.BusyOn -or $item.BusySsh -or $item.BusyOff
         $a = @(Get-UiRowActions $item)
         @($a | Where-Object { $null -eq $_ }).Count | Should -Be 0 -Because "seed $Seed"
-        ($a.Key -contains 'parsec') | Should -Be ($item.State -eq 'Running') -Because "seed $Seed"
-        if ($item.State -eq 'Running') {
+        ($a.Key -contains 'parsec') | Should -Be ($item.State -eq 'Running' -and [bool]$peer) -Because "seed $Seed"
+        if ($item.State -eq 'Running' -and $peer) {
             $a[1].Key | Should -Be 'parsec' -Because "seed $Seed"
             $a[1].Enabled | Should -Be (-not $item.BusyOff) -Because "seed $Seed"
         }

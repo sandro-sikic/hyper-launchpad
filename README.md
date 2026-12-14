@@ -17,10 +17,10 @@ A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines
   5 seconds (*Settings > Custom connections*, 0 turns it off), and only while the window is shown, not while it is hidden
   in the tray or minimized.
 - **SSH:** opens in the terminal chosen in Settings (Windows Terminal, Command Prompt, PowerShell, WezTerm, ...).
-- **Parsec:** the red button next to Connect, on a running VM and on every custom connection, opens
-  [Parsec](https://parsec.app) (`parsecd.exe`, from `Program Files\Parsec`, `%APPDATA%\Parsec` or `PATH`) and connects to
-  the host whose *Parsec peer ID* is set in the Edit window (`ParsecPeerId` in `config.json`; letters and digits only).
-  Without a peer ID it only opens Parsec, which lists the computers of your Parsec account.
+- **Parsec:** a VM or custom connection with a *Parsec peer ID* set in its Edit window (`ParsecPeerId` in `config.json`;
+  letters and digits only) gets a red button next to Connect (on a VM, once it is running). It opens
+  [Parsec](https://parsec.app) (`parsecd.exe`, from `Program Files\Parsec`, `%APPDATA%\Parsec` or `PATH`) connected to
+  that host. Without a peer ID there is no Parsec button.
 - **System tray:** closing the window only hides it; right-click the tray icon and choose Quit to exit.
 - **Run at startup:** *Settings > Startup* makes a Task Scheduler task, `Hyper-V Manager`, that starts the app with
   administrator rights (and so without a UAC prompt) when you sign in. Turning it off deletes the task. It starts the

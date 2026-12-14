@@ -158,8 +158,10 @@ function Get-UiSignature($Model) {
 }
 
 # The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect (RDP) + SSH + Edit (Edit also holds Delete).
-# Parsec comes right after Connect: on a running VM (its Parsec host only answers once it is up) and on every saved connection.
+# Parsec comes right after Connect, only when a Parsec peer ID is set (Edit): on a running VM (its Parsec host only
+# answers once it is up) and on a saved connection.
 function Get-UiRowActions($Item) {
+    $parsec = [bool]$Item.ParsecPeerId
     if ($Item.Kind -eq 'hv') {
         $first = if ($Item.State -eq 'Running') { 'Connect' } else { 'Start' }
         # Each button is disabled only by its own running job, so after Connect you can still SSH and the other way round.
@@ -169,16 +171,16 @@ function Get-UiRowActions($Item) {
         $usable = (($Item.State -in 'Off', 'Saved', 'Paused', 'Running') -and -not $Item.BusyOff -and -not $booting)
         @(
             @{ Key = 'on';  Text = $first; Enabled = ($usable -and -not $Item.BusyOn) }
-            if ($Item.State -eq 'Running') { @{ Key = 'parsec'; Text = 'Parsec'; Enabled = (-not $Item.BusyOff) } }     # not while it shuts down
+            if ($parsec -and $Item.State -eq 'Running') { @{ Key = 'parsec'; Text = 'Parsec'; Enabled = (-not $Item.BusyOff) } }     # not while it shuts down
             @{ Key = 'ssh'; Text = 'SSH';  Enabled = ($usable -and -not $Item.BusySsh) }
             @{ Key = 'off'; Text = 'Stop'; Enabled = ($Item.State -notin 'Off', 'Saved' -and -not $Item.BusyOff) }     # also while a Start / SSH is busy: Stop cancels it
             @{ Key = 'edit'; Text = 'Edit'; Enabled = (-not $Item.Busy) }
         )
     } else {
         @(
-            @{ Key = 'connect'; Text = 'Connect'; Enabled = $true },
-            @{ Key = 'parsec';  Text = 'Parsec';  Enabled = $true },
-            @{ Key = 'ssh';     Text = 'SSH';     Enabled = $true },
+            @{ Key = 'connect'; Text = 'Connect'; Enabled = $true }
+            if ($parsec) { @{ Key = 'parsec'; Text = 'Parsec'; Enabled = $true } }
+            @{ Key = 'ssh';     Text = 'SSH';     Enabled = $true }
             @{ Key = 'edit';    Text = 'Edit';    Enabled = $true }
         )
     }
