@@ -97,9 +97,9 @@ From the host it can also run through PowerShell Direct:
 `Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1 -ArgumentList (Get-Credential)`.
 The first credential signs in to the VM, and the second is the account to sign in automatically.
 
-### Parsec Helper (window)
+### Hyper-V Manager Helper (window)
 
-`src\guest\Parsec Helper.bat` opens a small window that does the same with buttons. Copy the `src\guest` folder into the VM
+`src\guest\Hyper-V Manager Helper.bat` opens a small window that does the same with buttons. Copy the `src\guest` folder into the VM
 and run the .bat file there. It asks for administrator rights itself.
 
 - **Parsec VDD > Download latest:** installs the newest Parsec VDD release from GitHub. It uses the SHA-256 that GitHub
@@ -145,5 +145,5 @@ not committed), the git files (`.gitignore`, `.gitattributes`, `.githooks\`) and
 | `assets\icon.ico` | the app icon (`tools\New-AppIcon.ps1` draws it) |
 | `launcher\Launcher.cs` | the source of `Hyper-V Manager.exe` (`tools\Build-Launcher.ps1` builds it) |
 | `tools\` | install, uninstall, icon and launcher scripts |
-| `guest\` | scripts to run inside a VM: `Enable-ParsecHeadless.ps1` and the Parsec Helper window (`ParsecHelper.ps1`, `Parsec Helper.bat`) |
+| `guest\` | scripts to run inside a VM: `Enable-ParsecHeadless.ps1` and the Hyper-V Manager Helper window (`HyperVManagerHelper.ps1`, `Hyper-V Manager Helper.bat`) |
 | `tests\` | Pester tests |
