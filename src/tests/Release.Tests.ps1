@@ -162,6 +162,27 @@ Describe 'the release workflow' {
     It 'only asks for permission to write the release' {
         $yml | Should -Match '(?m)^permissions:\s*\r?\n\s+contents: write\s*$'
     }
+    It 'does not use actions/checkout, which cannot fetch a SHA-256 repository' {
+        $yml | Should -Not -Match '(?m)^\s*-?\s*uses:\s*actions/checkout'
+    }
+    It 'gets the code into a repository with the same object format as this one' {
+        $format = (git -C $repo rev-parse --show-object-format).Trim()
+        $yml | Should -Match "git init --object-format=$format"
+    }
+    It 'gets the code before the first step that needs it' {
+        $yml.IndexOf('Get the code') | Should -BeGreaterThan -1
+        $yml.IndexOf('Get the code') | Should -BeLessThan $yml.IndexOf('Check the tag matches VERSION')
+    }
+    It 'fetches only the tag being released, and stops when git fails' {
+        $yml | Should -Match 'fetch --depth 1 origin "refs/tags/\$\(\$env:GITHUB_REF_NAME\)'
+        ([regex]::Matches($yml, 'if \(\$LASTEXITCODE\) \{ throw')).Count | Should -BeGreaterOrEqual 2
+    }
+    It 'sends the token in a header, never in the remote URL' {
+        $yml | Should -Match 'http\.extraheader="AUTHORIZATION: basic \$auth"'
+        $yml | Should -Not -Match 'https://[^"\s]*@github\.com'
+        $yml | Should -Not -Match 'x-access-token:\$\{\{'
+    }
+    It 'tells gh which repository to publish to' { $yml | Should -Match 'GH_REPO: \$\{\{ github\.repository \}\}' }
 }
 
 Describe 'the README install commands' {
