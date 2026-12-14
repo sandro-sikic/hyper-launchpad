@@ -391,7 +391,11 @@ $script:MPresetCustom = @{}      # setting key -> $true while its "Custom" butto
 
 # What the page shows. Type: toggle | text | number (Min/Max) | choice (Options = value, caption) | dropdown |
 # presets (Options = value, caption buttons plus a Custom button that shows a text field; the value is saved as text).
+# A toggle with Get and Set keeps its state outside config.json: Get reads it, Set applies it, and Reset leaves it alone.
 $script:MSettingGroups = @(
+    @{ Title = 'Startup'; Items = @(
+        @{ Key = 'RunAtStartup'; Type = 'toggle'; Label = 'Run at startup'; Desc = 'Starts Hyper-V Manager when you sign in to Windows, with a Task Scheduler task that gives it administrator rights without a UAC prompt. Anything that can change this copy''s files then runs as administrator at every sign-in, so install it protected first (see Security).'; Get = { Test-HvmStartupTask }; Set = { param($On) Set-HvmStartupTask $On -ConfigFile $script:MConfigArg } }
+    ) },
     @{ Title = 'GPU pass-through'; Items = @(
         @{ Key = 'GpuFilter'; Type = 'presets'; Label = 'Graphics card'; Desc = 'Only host GPUs whose name contains this text are shared with the VMs. Pick your GPU maker, or Custom to type part of the GPU name (for example RTX 4070). Leave the Custom field empty to use every GPU.'; Options = @(@('NVIDIA', 'NVIDIA'), @('AMD', 'AMD'), @('Intel', 'Intel')) },
         @{ Key = 'SetupGpuAdapter'; Type = 'toggle'; Label = 'Add the GPU adapter automatically'; Desc = 'If a VM has no GPU partition yet, add and configure one before it starts.' },
@@ -532,6 +536,17 @@ function Set-MainChoiceLook($Button, [bool]$On) {
     $Button.Invalidate()
 }
 
+# A switch whose state lives outside config.json (Run at startup): applies it at once, and flips back if that fails
+function Set-MainLiveToggle($Toggle) {
+    if ($Toggle.Tag.Undoing) { return }
+    try { & $Toggle.Tag.Set $Toggle.Checked; Set-MainStatus 'Saved' }
+    catch {
+        $Toggle.Tag.Undoing = $true
+        try { $Toggle.Checked = -not $Toggle.Checked } finally { $Toggle.Tag.Undoing = $false }
+        Set-MainStatus "Could not change it: $($_.Exception.Message)" $true
+    }
+}
+
 function Select-MainChoice([string]$Key, [string]$Value) {
     Save-MainSetting $Key $Value
     foreach ($button in $script:MSettingChoices[$Key]) { Set-MainChoiceLook $button ($button.Tag.Value -eq $Value) }
@@ -570,7 +585,7 @@ function Reset-MainSettings {
 
 function Restore-MainDefaults {
     $defaults = Get-HvmTunableSettings
-    $keys = @($script:MSettingGroups | ForEach-Object { $_.Items } | Where-Object { $_.Type -notin "action", "info" } | ForEach-Object { $_.Key })    # buttons and notes hold no value
+    $keys = @($script:MSettingGroups | ForEach-Object { $_.Items } | Where-Object { $_.Type -notin "action", "info" -and -not $_.Set } | ForEach-Object { $_.Key })    # buttons, notes and Run at startup hold no value in config.json
     try {
         Update-HvmConfigFile $script:UiConfig { param($data) foreach ($k in $keys) { $data.Settings[$k] = $defaults[$k] } }.GetNewClosure()
         $script:MPresetCustom = @{}
@@ -607,12 +622,14 @@ function Update-MainSettingsPage($Panel, [int]$cx, [int]$cw) {
         $Panel.Controls.Add((New-UiLine $cx $cy $cw $line))
         $cy += 14
         foreach ($item in $group.Items) {
-            $value = $cfg[$item.Key]
-            $desc = if ($item.Desc -is [scriptblock]) { & $item.Desc } else { $item.Desc }     # a note can be worked out when the page is built
+            $value = if ($item.Get) {
+                try { & $item.Get } catch { Write-UiLog "Settings: could not read $($item.Key): $($_.Exception.Message)"; $false }
+            } else { $cfg[$item.Key] }
+            $desc =if ($item.Desc -is [scriptblock]) { & $item.Desc } else { $item.Desc }     # a note can be worked out when the page is built
             if ($item.Type -eq 'toggle') {
                 $toggle = New-MainToggle $item.Label $cx $cy $cw ([bool]$value)
-                $toggle.Tag = @{ Key = $item.Key }
-                $toggle.Add_CheckedChanged({ Save-MainSetting $this.Tag.Key $this.Checked })
+                $toggle.Tag = @{ Key = $item.Key; Set = $item.Set; Undoing = $false }
+                $toggle.Add_CheckedChanged({ if ($this.Tag.Set) { Set-MainLiveToggle $this } else { Save-MainSetting $this.Tag.Key $this.Checked } })
                 $Panel.Controls.Add($toggle)
                 $cy += 28
                 if ($desc) {
@@ -1121,6 +1138,7 @@ function Initialize-MainWindow($Theme, [string]$ConfigFile) {
 function Start-MainWindow($Theme, [string]$ScriptPath, [string]$ConfigFile, [string]$Shot) {
     $T = $Theme
     if (-not $Shot) { Assert-UiAdmin $ScriptPath $ConfigFile }
+    $script:MConfigArg = $ConfigFile      # passed on to the startup task, so it opens the same settings file
     Initialize-MainWindow $T $ConfigFile
     $form = New-UiForm $(if ($T.Title) { $T.Title } else { 'Hyper-V' }) 360 300 $T.Back $script:MfBody
     $form.FormBorderStyle = 'Sizable'; $form.MaximizeBox = $false
