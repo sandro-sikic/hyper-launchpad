@@ -36,6 +36,7 @@ $theme = @{
     Back = (Clr '#161411'); Surface = (Clr '#1f1c17'); Surface2 = (Clr '#2d2921'); Border = (Clr '#36312a'); Field = (Clr '#12100d')
     Text = (Clr '#f1ece2'); Muted = (Clr '#9a917f'); Accent = (Clr '#f5a524'); AccentFg = (Clr '#2a1c00')
     Run = (Clr '#a3e635'); Off = (Clr '#8d8574'); Warn = (Clr '#f5a524'); ThumbBack = (Clr '#0d0b09')
+    Parsec = (Clr '#e5484d'); ParsecFg = (Clr '#ffffff')     # the red Parsec button
     RadiusCard = 10; RadiusBtn = 8; RadiusInput = 8; RadiusThumb = 8
     Font = 'Segoe UI Variable Text'; FontBold = 'Segoe UI Variable Display'
     HeaderCaps = $true     # small-caps section titles

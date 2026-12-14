@@ -17,6 +17,10 @@ A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines
   5 seconds (*Settings > Custom connections*, 0 turns it off), and only while the window is shown, not while it is hidden
   in the tray or minimized.
 - **SSH:** opens in the terminal chosen in Settings (Windows Terminal, Command Prompt, PowerShell, WezTerm, ...).
+- **Parsec:** the red button next to Connect, on a running VM and on every custom connection, opens
+  [Parsec](https://parsec.app) (`parsecd.exe`, from `Program Files\Parsec`, `%APPDATA%\Parsec` or `PATH`) and connects to
+  the host whose *Parsec peer ID* is set in the Edit window (`ParsecPeerId` in `config.json`; letters and digits only).
+  Without a peer ID it only opens Parsec, which lists the computers of your Parsec account.
 - **System tray:** closing the window only hides it; right-click the tray icon and choose Quit to exit.
 - **Run at startup:** *Settings > Startup* makes a Task Scheduler task, `Hyper-V Manager`, that starts the app with
   administrator rights (and so without a UAC prompt) when you sign in. Turning it off deletes the task. It starts the
@@ -47,7 +51,7 @@ you can also edit it by hand while the app is closed.
 |---------------|---------------|
 | `Version`     | the file format version |
 | `Settings`    | every tunable value (GPU filter, Remote Desktop options, SSH defaults and terminal, timeouts, ...) |
-| `Vms`         | per VM: `PreLaunchScript`, `Gpu` switch, `SshUser`/`SshPort`/`SshKeyFile`/`SshForwardAgent`, the Remote Desktop options (`RdpUser`, `Fullscreen`, `Multimon`, `Clipboard`, `Microphone`, `Printers`, `Smartcards`, `Webauthn`, `Drives`), `Hidden`, `Order` |
+| `Vms`         | per VM: `PreLaunchScript`, `Gpu` switch, `ParsecPeerId`, `SshUser`/`SshPort`/`SshKeyFile`/`SshForwardAgent`, the Remote Desktop options (`RdpUser`, `Fullscreen`, `Multimon`, `Clipboard`, `Microphone`, `Printers`, `Smartcards`, `Webauthn`, `Drives`), `Hidden`, `Order` |
 | `Connections` | the saved custom connections |
 | `GpuCache`    | the host GPU driver file scan, refreshed when the driver changes |
 

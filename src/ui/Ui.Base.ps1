@@ -460,6 +460,7 @@ function Invoke-UiAction($Item, [string]$Key) {
             'ssh'     { if ($Item.Kind -eq 'hv') { Start-UiJob $Item 'Ssh' } else { Connect-UiCustomSsh $Item } }
             'off'     { Start-UiJob $Item 'Off' }
             'connect' { Connect-UiCustom $Item }
+            'parsec'  { Connect-UiParsec $Item }
             'create'  { [void](Show-UiEditDialog $null) }
             'edit'    { [void](Show-UiEditDialog $Item) }
         }

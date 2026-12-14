@@ -108,12 +108,14 @@ function Get-UiModel {
     # VMs the user hid (Hidden in their Vms entry of config.json); a VM without an entry, such as a new one, is shown
     $hidden = @($file.Vms | Where-Object { $_.Hidden -eq $true } | ForEach-Object { "$($_.Name)" })
     $order = @{}; foreach ($v in @($file.Vms)) { if ($null -ne $v.Order) { $order["$($v.Name)"] = [int]$v.Order } }      # the order the user gave the VMs (Order of their Vms entry)
+    $peers = @{}; foreach ($v in @($file.Vms)) { if ($v.ParsecPeerId) { $peers["$($v.Name)"] = "$($v.ParsecPeerId)" } }      # the Parsec peer ID of a VM (its Edit window)
     try {
         $snapshot = Get-UiVmSnapshot
         $loading = $snapshot.Loading
         $hv = @($snapshot.Vms | ForEach-Object {
             [pscustomobject]@{
                 Kind = 'hv'; Name = $_.Name; State = $_.State; Detail = $_.State; Hidden = ($hidden -contains $_.Name); Status = $null; Busy = $false; BusyOn = $false; BusySsh = $false; BusyOff = $false
+                ParsecPeerId = $(if ($peers.ContainsKey("$($_.Name)")) { $peers["$($_.Name)"] } else { '' })
                 Cpus = $_.Cpus; RamBytes = $_.RamBytes; CpuUsage = $_.CpuUsage; RamUsedBytes = $_.RamUsedBytes; RamDemandBytes = $_.RamDemandBytes
             }
         })
@@ -133,7 +135,7 @@ function Get-UiModel {
         [pscustomobject]@{
             Kind = 'rdp'; Name = "$($_.Name)"; Hidden = ($_.Hidden -eq $true); State = 'RDP/SSH'; Detail = "$($_.Address)"; Address = "$($_.Address)"; User = "$($_.User)"; Busy = $false
             Online = $(if ($states.ContainsKey("$($_.Name)")) { [bool]$states["$($_.Name)"] } else { $null })
-            Port = $(if ($_.Port) { [int]$_.Port } else { 0 }); KeyFile = "$($_.KeyFile)"
+            Port = $(if ($_.Port) { [int]$_.Port } else { 0 }); KeyFile = "$($_.KeyFile)"; ParsecPeerId = "$($_.ParsecPeerId)"
             Fullscreen = if ($null -ne $_.Fullscreen) { [bool]$_.Fullscreen } else { $rdp.Fullscreen }
             Multimon   = if ($null -ne $_.Multimon)   { [bool]$_.Multimon }   else { $rdp.Multimon }
             Clipboard  = if ($null -ne $_.Clipboard)  { [bool]$_.Clipboard }  else { $rdp.Clipboard }
@@ -151,11 +153,12 @@ function Get-UiModel {
 function Get-UiSignature($Model) {
     # the status text is left out on purpose: it changes every few seconds while a job waits, and a changed signature
     # rebuilds the whole list (a flash). The window updates that text in place instead (Update-Live).
-    ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Hidden)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)" }) -join ';') + '#' +
-    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)|$($_.Online)|$($_.Hidden)" }) -join ';') + '#' + $Model.Error + '#' + $Model.Loading
+    ((@($Model.HyperV) | ForEach-Object { "$($_.Name)|$($_.State)|$($_.Hidden)|$($_.BusyOn)|$($_.BusySsh)|$($_.BusyOff)|$($_.ParsecPeerId)" }) -join ';') + '#' +
+    ((@($Model.Custom) | ForEach-Object { "$($_.Name)|$($_.Address)|$($_.User)|$($_.Port)|$($_.KeyFile)|$($_.Online)|$($_.Hidden)|$($_.ParsecPeerId)" }) -join ';') + '#' + $Model.Error + '#' + $Model.Loading
 }
 
-# The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect (RDP) + SSH + Edit (Edit also holds Delete)
+# The buttons of a row: Hyper-V = Start/Connect + SSH + Stop + Edit, Custom = Connect (RDP) + SSH + Edit (Edit also holds Delete).
+# Parsec comes right after Connect: on a running VM (its Parsec host only answers once it is up) and on every saved connection.
 function Get-UiRowActions($Item) {
     if ($Item.Kind -eq 'hv') {
         $first = if ($Item.State -eq 'Running') { 'Connect' } else { 'Start' }
@@ -165,14 +168,16 @@ function Get-UiRowActions($Item) {
         $booting = ($Item.State -in 'Off', 'Saved', 'Paused' -and ($Item.BusyOn -or $Item.BusySsh))
         $usable = (($Item.State -in 'Off', 'Saved', 'Paused', 'Running') -and -not $Item.BusyOff -and -not $booting)
         @(
-            @{ Key = 'on';  Text = $first; Enabled = ($usable -and -not $Item.BusyOn) },
-            @{ Key = 'ssh'; Text = 'SSH';  Enabled = ($usable -and -not $Item.BusySsh) },
-            @{ Key = 'off'; Text = 'Stop'; Enabled = ($Item.State -notin 'Off', 'Saved' -and -not $Item.BusyOff) },     # also while a Start / SSH is busy: Stop cancels it
+            @{ Key = 'on';  Text = $first; Enabled = ($usable -and -not $Item.BusyOn) }
+            if ($Item.State -eq 'Running') { @{ Key = 'parsec'; Text = 'Parsec'; Enabled = (-not $Item.BusyOff) } }     # not while it shuts down
+            @{ Key = 'ssh'; Text = 'SSH';  Enabled = ($usable -and -not $Item.BusySsh) }
+            @{ Key = 'off'; Text = 'Stop'; Enabled = ($Item.State -notin 'Off', 'Saved' -and -not $Item.BusyOff) }     # also while a Start / SSH is busy: Stop cancels it
             @{ Key = 'edit'; Text = 'Edit'; Enabled = (-not $Item.Busy) }
         )
     } else {
         @(
             @{ Key = 'connect'; Text = 'Connect'; Enabled = $true },
+            @{ Key = 'parsec';  Text = 'Parsec';  Enabled = $true },
             @{ Key = 'ssh';     Text = 'SSH';     Enabled = $true },
             @{ Key = 'edit';    Text = 'Edit';    Enabled = $true }
         )
@@ -188,8 +193,9 @@ function Get-UiVmSetting([string]$Name) { Get-HvmVmSettings $Name $script:UiConf
 $script:UiVmRdpNames = @('RdpUser', 'Fullscreen', 'Multimon', 'Clipboard', 'Microphone', 'Printers', 'Smartcards', 'Webauthn', 'Drives')
 
 # Saves the settings under the (possibly new) name and drops the entry of the old name. $Rdp holds the Remote Desktop
-# options (the names of $script:UiVmRdpNames); without it a VM keeps the ones it already has.
-function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [bool]$Gpu, [string]$SshUser = '', [int]$SshPort = 0, [string]$SshKeyFile = '', [bool]$SshForwardAgent = $false, $Rdp = $null) {
+# options (the names of $script:UiVmRdpNames); without it a VM keeps the ones it already has. The same goes for
+# $ParsecPeerId: $null keeps the saved one, '' clears it.
+function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [bool]$Gpu, [string]$SshUser = '', [int]$SshPort = 0, [string]$SshKeyFile = '', [bool]$SshForwardAgent = $false, $Rdp = $null, $ParsecPeerId = $null) {
     $rdpNames = $script:UiVmRdpNames          # a copy: the closure below cannot see script-scope variables
     $entry = [pscustomobject]@{ Name = $NewName; PreLaunchScript = $Script; Gpu = $Gpu; SshUser = $SshUser; SshPort = $SshPort; SshKeyFile = $SshKeyFile; SshForwardAgent = $SshForwardAgent }
     Update-HvmConfigFile $script:UiConfig {
@@ -201,6 +207,8 @@ function Set-UiVmSetting([string]$OldName, [string]$NewName, [string]$Script, [b
             $value = if ($Rdp) { $Rdp.$name } elseif ($previous) { $previous.$name }
             if ($null -ne $value) { $entry | Add-Member -NotePropertyName $name -NotePropertyValue $value }
         }
+        $peer = if ($null -ne $ParsecPeerId) { "$ParsecPeerId" } elseif ($previous) { "$($previous.ParsecPeerId)" }
+        if ($peer) { $entry | Add-Member -NotePropertyName ParsecPeerId -NotePropertyValue $peer }
         $data.Vms = @(@($data.Vms | Where-Object { $_.Name -ne $OldName -and $_.Name -ne $NewName }) + $entry)
     }.GetNewClosure()
 }
@@ -294,20 +302,39 @@ function Get-UiRdpInputProblem([string]$User, [string]$Drives) {
 
 # The problem with what was typed into the dialog of a Hyper-V VM, or $null. $OriginalName is the VM's current name
 # (renaming to a name another VM already has is refused).
-function Get-UiVmProblem([string]$Name, [string]$OriginalName, [string]$ScriptPath, [string]$RdpUser = '', [string]$Drives = '') {
+function Get-UiVmProblem([string]$Name, [string]$OriginalName, [string]$ScriptPath, [string]$RdpUser = '', [string]$Drives = '', [string]$ParsecPeerId = '') {
     $problem = Get-UiNameProblem $Name
     if ($problem) { return $problem }
     if ($Name -ne $OriginalName -and (Get-VM -Name $Name -ErrorAction SilentlyContinue)) { return "A VM named '$Name' already exists." }
     if ($ScriptPath -and -not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) { return "The pre-launch script was not found:`n$ScriptPath" }
-    Get-UiRdpInputProblem $RdpUser $Drives
+    $problem = Get-UiRdpInputProblem $RdpUser $Drives
+    if ($problem) { return $problem }
+    Get-HvmParsecPeerIdProblem $ParsecPeerId
 }
 
 # The problem with what was typed into the dialog of a saved connection, or $null. $Existing are the saved
 # connections; $OriginalName is the name of the one being edited ('' for a new one).
-function Get-UiConnectionProblem([string]$Name, [string]$Address, [string]$User, [string]$Drives, $Existing, [string]$OriginalName) {
+function Get-UiConnectionProblem([string]$Name, [string]$Address, [string]$User, [string]$Drives, $Existing, [string]$OriginalName, [string]$ParsecPeerId = '') {
     $problem = Get-UiNameProblem $Name
     if ($problem) { return $problem }
     if (@($Existing | Where-Object { $_.Name -eq $Name -and $_.Name -ne $OriginalName }).Count) { return "A connection named '$Name' already exists." }
     if ($Address -notmatch $script:HvmHostPattern) { return 'Enter a host name or IP address (letters, digits, dots, dashes, colons).' }
-    Get-UiRdpInputProblem $User $Drives
+    $problem = Get-UiRdpInputProblem $User $Drives
+    if ($problem) { return $problem }
+    Get-HvmParsecPeerIdProblem $ParsecPeerId
 }
+
+# ---------- Parsec ----------
+
+# The saved Parsec peer ID of a VM or a connection, read from config.json at the moment of the click (a card may have
+# been drawn before an edit), or '' when it has none
+function Get-UiParsecPeerId($Item) {
+    $file = Read-HvmConfigFile $script:UiConfig
+    $list = if ($Item.Kind -eq 'hv') { $file.Vms } else { $file.Connections }
+    $hit = @(@($list) | Where-Object { $_.Name -eq $Item.Name })[0]
+    if ($hit -and $hit.ParsecPeerId) { "$($hit.ParsecPeerId)" } else { '' }
+}
+
+# The Parsec button: opens Parsec connected to the Parsec host of the VM or the connection (or only opens Parsec when
+# no peer ID is saved)
+function Connect-UiParsec($Item) { Connect-HvmParsec (Get-UiParsecPeerId $Item) }

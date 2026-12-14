@@ -241,10 +241,161 @@ Describe 'Get-UiRowActions' {
         (Get-Row $a 'ssh').Enabled | Should -BeFalse
         (Get-Row $a 'off').Enabled | Should -BeFalse
     }
-    It 'gives a saved connection Connect, SSH and Edit, all enabled' {
+    It 'gives a saved connection Connect, Parsec, SSH and Edit, all enabled' {
         $a = @(Get-UiRowActions ([pscustomobject]@{ Kind = 'rdp' }))
-        $a.Key | Should -Be @('connect', 'ssh', 'edit')
+        $a.Key | Should -Be @('connect', 'parsec', 'ssh', 'edit')
         ($a | Where-Object { -not $_.Enabled }).Count | Should -Be 0
+    }
+}
+
+Describe 'Get-UiRowActions: the Parsec button' {
+    It 'puts Parsec right after Connect on a running VM, enabled' {
+        $a = @(Get-UiRowActions (New-HvItem @{ State = 'Running' }))
+        $a.Key | Should -Be @('on', 'parsec', 'ssh', 'off', 'edit')
+        (Get-Row $a 'parsec').Text | Should -Be 'Parsec'
+        (Get-Row $a 'parsec').Enabled | Should -BeTrue
+    }
+    It 'has no Parsec button on a VM that is not running' -ForEach @(@{ S = 'Off' }, @{ S = 'Saved' }, @{ S = 'Paused' }, @{ S = 'Starting' }, @{ S = 'Stopping' }) {
+        $a = @(Get-UiRowActions (New-HvItem @{ State = $S }))
+        $a.Key | Should -Not -Contain 'parsec'
+        $a.Key | Should -Be @('on', 'ssh', 'off', 'edit')
+    }
+    It 'disables Parsec while the VM is being stopped' {
+        (Get-Row @(Get-UiRowActions (New-HvItem @{ State = 'Running'; Busy = $true; BusyOff = $true })) 'parsec').Enabled | Should -BeFalse
+    }
+    It 'keeps Parsec usable while Connect or SSH is busy' {
+        (Get-Row @(Get-UiRowActions (New-HvItem @{ State = 'Running'; Busy = $true; BusyOn = $true })) 'parsec').Enabled | Should -BeTrue
+        (Get-Row @(Get-UiRowActions (New-HvItem @{ State = 'Running'; Busy = $true; BusySsh = $true })) 'parsec').Enabled | Should -BeTrue
+    }
+    It 'puts Parsec second on a saved connection, whether it is online, offline or not checked' -ForEach @(@{ O = $true }, @{ O = $false }, @{ O = $null }) {
+        $a = @(Get-UiRowActions ([pscustomobject]@{ Kind = 'rdp'; Online = $O }))
+        $a[1].Key | Should -Be 'parsec'
+        $a[1].Enabled | Should -BeTrue
+    }
+    It 'has Parsec exactly when the VM runs, always second and never an empty entry (property, 60 seeds)' -ForEach (1..60 | ForEach-Object { @{ Seed = $_ } }) {
+        $r = [System.Random]::new($Seed)
+        $states = 'Off', 'Saved', 'Paused', 'Running', 'Starting', 'Stopping', 'Saving', 'Resuming'
+        $item = New-HvItem @{ State = $states[$r.Next($states.Count)]; BusyOn = ($r.Next(2) -eq 1); BusySsh = ($r.Next(2) -eq 1); BusyOff = ($r.Next(2) -eq 1) }
+        $item.Busy = $item.BusyOn -or $item.BusySsh -or $item.BusyOff
+        $a = @(Get-UiRowActions $item)
+        @($a | Where-Object { $null -eq $_ }).Count | Should -Be 0 -Because "seed $Seed"
+        ($a.Key -contains 'parsec') | Should -Be ($item.State -eq 'Running') -Because "seed $Seed"
+        if ($item.State -eq 'Running') {
+            $a[1].Key | Should -Be 'parsec' -Because "seed $Seed"
+            $a[1].Enabled | Should -Be (-not $item.BusyOff) -Because "seed $Seed"
+        }
+        $a[0].Key | Should -Be 'on' -Because "seed $Seed"
+        $a[-1].Key | Should -Be 'edit' -Because "seed $Seed"
+    }
+}
+
+Describe 'Parsec peer IDs of VMs and connections' {
+    BeforeEach {
+        Mock Get-HvmVmList {
+            @([pscustomobject]@{ Name = 'a'; State = 'Running' }, [pscustomobject]@{ Name = 'b'; State = 'Off' }, [pscustomobject]@{ Name = 'z'; State = 'Off' })
+        }
+        Set-Content $script:UiConfig ('{"Vms":[{"Name":"a","ParsecPeerId":"PeerA1"},{"Name":"b","Hidden":true}],' +
+            '"Connections":[{"Name":"c1","Address":"h1","ParsecPeerId":"PeerC1"},{"Name":"c2","Address":"h2"}]}')
+    }
+    It 'puts the peer ID of a VM and of a connection into the model' {
+        $m = Get-UiModel
+        ($m.HyperV | Where-Object Name -eq 'a').ParsecPeerId | Should -Be 'PeerA1'
+        ($m.Custom | Where-Object Name -eq 'c1').ParsecPeerId | Should -Be 'PeerC1'
+    }
+    It 'gives an empty peer ID to a VM or connection without one, and to a VM without an entry' {
+        $m = Get-UiModel
+        ($m.HyperV | Where-Object Name -eq 'b').ParsecPeerId | Should -Be ''
+        ($m.HyperV | Where-Object Name -eq 'z').ParsecPeerId | Should -Be ''
+        ($m.Custom | Where-Object Name -eq 'c2').ParsecPeerId | Should -Be ''
+    }
+    It 'changes the signature when a peer ID changes, so the cards are drawn again' {
+        $before = Get-UiSignature (Get-UiModel)
+        Set-UiVmSetting 'a' 'a' '' $true -ParsecPeerId 'Other'
+        $mid = Get-UiSignature (Get-UiModel)
+        $mid | Should -Not -Be $before
+        Save-UiCustom @([pscustomobject]@{ Name = 'c1'; Address = 'h1'; ParsecPeerId = 'Changed' })
+        Get-UiSignature (Get-UiModel) | Should -Not -Be $mid
+    }
+    It 'reads the saved peer ID at the time of the click' {
+        Get-UiParsecPeerId ([pscustomobject]@{ Kind = 'hv'; Name = 'a'; ParsecPeerId = 'stale' }) | Should -Be 'PeerA1'
+        Get-UiParsecPeerId ([pscustomobject]@{ Kind = 'rdp'; Name = 'c1' }) | Should -Be 'PeerC1'
+    }
+    It 'reads an empty peer ID for an entry without one, a missing entry, or no config file' {
+        Get-UiParsecPeerId ([pscustomobject]@{ Kind = 'hv'; Name = 'b' }) | Should -Be ''
+        Get-UiParsecPeerId ([pscustomobject]@{ Kind = 'hv'; Name = 'nope' }) | Should -Be ''
+        Get-UiParsecPeerId ([pscustomobject]@{ Kind = 'rdp'; Name = 'c2' }) | Should -Be ''
+        Get-UiParsecPeerId ([pscustomobject]@{ Kind = 'rdp'; Name = 'a' }) | Should -Be ''          # a VM name is not a connection
+        Remove-Item $script:UiConfig
+        Get-UiParsecPeerId ([pscustomobject]@{ Kind = 'hv'; Name = 'a' }) | Should -Be ''
+    }
+    It 'opens Parsec with the saved peer ID of the clicked card' {
+        Mock Connect-HvmParsec {}
+        Connect-UiParsec ([pscustomobject]@{ Kind = 'rdp'; Name = 'c1' })
+        Should -Invoke Connect-HvmParsec -Times 1 -ParameterFilter { $PeerId -eq 'PeerC1' }
+        Connect-UiParsec ([pscustomobject]@{ Kind = 'hv'; Name = 'b' })
+        Should -Invoke Connect-HvmParsec -Times 1 -ParameterFilter { $PeerId -eq '' }
+    }
+    It 'passes on the error when Parsec cannot be opened' {
+        Mock Connect-HvmParsec { throw 'Parsec was not found.' }
+        { Connect-UiParsec ([pscustomobject]@{ Kind = 'hv'; Name = 'a' }) } | Should -Throw 'Parsec was not found.'
+    }
+}
+
+Describe 'Set-UiVmSetting: the Parsec peer ID' {
+    It 'saves the peer ID' {
+        Set-UiVmSetting 'vm' 'vm' '' $true -ParsecPeerId 'Abc123'
+        (Get-UiVmSetting 'vm').ParsecPeerId | Should -Be 'Abc123'
+    }
+    It 'keeps the saved peer ID when none is given' {
+        Set-UiVmSetting 'vm' 'vm' '' $true -ParsecPeerId 'Abc123'
+        Set-UiVmSetting 'vm' 'vm' 'C:/s.ps1' $false
+        (Get-UiVmSetting 'vm').ParsecPeerId | Should -Be 'Abc123'
+    }
+    It 'clears the peer ID when an empty one is given, leaving no property behind' {
+        Set-UiVmSetting 'vm' 'vm' '' $true -ParsecPeerId 'Abc123'
+        Set-UiVmSetting 'vm' 'vm' '' $true -ParsecPeerId ''
+        (Get-UiVmSetting 'vm').ParsecPeerId | Should -Be ''
+        ((Read-HvmConfigFile $script:UiConfig).Vms[0].PSObject.Properties.Name) | Should -Not -Contain 'ParsecPeerId'
+    }
+    It 'keeps the peer ID through a rename' {
+        Set-UiVmSetting 'old' 'old' '' $true -ParsecPeerId 'Abc123'
+        Set-UiVmSetting 'old' 'new' '' $true
+        (Get-UiVmSetting 'new').ParsecPeerId | Should -Be 'Abc123'
+    }
+    It 'writes no peer ID for a new VM saved without one' {
+        Set-UiVmSetting 'vm' 'vm' '' $true
+        ((Read-HvmConfigFile $script:UiConfig).Vms[0].PSObject.Properties.Name) | Should -Not -Contain 'ParsecPeerId'
+    }
+    It 'reads back any valid peer ID it saved (property, 40 seeds)' -ForEach (1..40 | ForEach-Object { @{ Seed = $_ } }) {
+        $r = [System.Random]::new($Seed)
+        $chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+        $id = -join (1..$r.Next(1, 65) | ForEach-Object { $chars[$r.Next($chars.Length)] })
+        Set-UiVmSetting 'vm' 'vm' '' $true -ParsecPeerId $id
+        Set-UiVmSetting 'vm' 'vm' '' ($r.Next(2) -eq 1)          # a later save without a peer ID keeps it
+        (Get-UiVmSetting 'vm').ParsecPeerId | Should -BeExactly $id -Because "seed $Seed"
+    }
+}
+
+Describe 'Get-UiVmProblem and Get-UiConnectionProblem: the Parsec peer ID' {
+    BeforeEach { Mock Get-VM { $null } }
+    It 'accepts an empty or a valid peer ID' {
+        Get-UiVmProblem 'vm' 'vm' '' '' '' '' | Should -BeNullOrEmpty
+        Get-UiVmProblem 'vm' 'vm' '' '' '' 'Abc123' | Should -BeNullOrEmpty
+        Get-UiConnectionProblem 'n' 'h' '' '' @() '' 'Abc123' | Should -BeNullOrEmpty
+        Get-UiConnectionProblem 'n' 'h' '' '' @() '' | Should -BeNullOrEmpty
+    }
+    It 'refuses a peer ID with other characters' -ForEach @(@{ P = 'a b' }, @{ P = 'a;calc' }, @{ P = "a`nb" }, @{ P = 'peer_id=x' }, @{ P = 'a-b' }) {
+        Get-UiVmProblem 'vm' 'vm' '' '' '' $P | Should -BeLike '*Parsec peer ID*'
+        Get-UiConnectionProblem 'n' 'h' '' '' @() '' $P | Should -BeLike '*Parsec peer ID*'
+    }
+    It 'refuses a peer ID longer than 64 characters' {
+        Get-UiVmProblem 'vm' 'vm' '' '' '' ('a' * 65) | Should -BeLike '*Parsec peer ID*'
+    }
+    It 'reports the name and the Remote Desktop problems before the peer ID' {
+        Get-UiVmProblem '' 'vm' '' '' '' 'a b' | Should -Be 'Enter a name.'
+        Get-UiVmProblem 'vm' 'vm' '' "a`nb" '' 'a b' | Should -Be 'The user name must be one line.'
+        Get-UiConnectionProblem 'n' 'bad host' '' '' @() '' 'a b' | Should -BeLike '*host name or IP address*'
+        Get-UiConnectionProblem 'n' 'h' '' "C:`nD:" @() '' 'a b' | Should -Be 'The drives list must be one line.'
     }
 }
 

@@ -33,7 +33,7 @@ $script:Collapsed = @{}
 $script:MManage = $false     # the edit mode of the list is on: every row is a checkbox and a drag handle instead of a card
 $script:MDragCards = @{}     # group -> its rows in the edit mode, first to last (what a drag moves around)
 $script:MDrag = $null        # the row being dragged, while the mouse button is down
-$script:Glyph = @{ Start = 0xE768; Connect = 0xE7F4; SSH = 0xE756; List = 0xE9D5; Check = 0xE73E; Stop = 0xE71A; Remove = 0xE74D; Edit = 0xE70F; Add = 0xE710; Down = 0xE70D; Right = 0xE76C; Settings = 0xE713; Grip = 0xE700 }
+$script:Glyph = @{ Start = 0xE768; Connect = 0xE7F4; Parsec = 0xE7FC; SSH = 0xE756; List = 0xE9D5; Check = 0xE73E; Stop = 0xE71A; Remove = 0xE74D; Edit = 0xE70F; Add = 0xE710; Down = 0xE70D; Right = 0xE76C; Settings = 0xE713; Grip = 0xE700 }
 
 # The scroll bars of a scrolling panel follow the theme (the native ones are white otherwise)
 function Set-MainScrollTheme($Panel) {
@@ -72,7 +72,10 @@ function New-MainCheck([bool]$On, [int]$X, [int]$Y) {
 
 function New-MainIcon($Spec, $Item, [int]$X, [int]$Y, [int]$W, [int]$H, [bool]$Primary) {
     $T = $script:MT
-    if ($Primary) {
+    if ($Spec.Key -eq 'parsec') {          # Parsec: its own red, so it stands apart from Remote Desktop
+        $fill = $T.Parsec; $fore = $T.ParsecFg; $border = $null
+        $disFill = Get-UiMix $T.Surface2 $T.Surface 0.4
+    } elseif ($Primary) {
         $fill = $T.Accent; $fore = $T.AccentFg; $border = $null
         $disFill = Get-UiMix $T.Surface2 $T.Surface 0.4
     } elseif ($T.Outline) {
@@ -85,7 +88,7 @@ function New-MainIcon($Spec, $Item, [int]$X, [int]$Y, [int]$W, [int]$H, [bool]$P
     $b = New-UiBtn '' $X $Y $W $H $fill $fore $T.RadiusBtn $Spec.Enabled $script:MfBody $border $T.Surface $disFill (Get-UiMix $T.Muted $T.Surface 0.5) -Item $Item -Key $Spec.Key
     $b.Icon = ConvertTo-MainGlyph $script:Glyph[$Spec.Text]
     $b.IconFont = $script:MfIcon
-    $script:MTip.SetToolTip($b, "$($Spec.Text) $($Item.Name)")
+    $script:MTip.SetToolTip($b, $(if ($Spec.Key -eq 'parsec') { "Connect to $($Item.Name) with Parsec" } else { "$($Spec.Text) $($Item.Name)" }))
     $b
 }
 
@@ -839,6 +842,16 @@ function Add-MainTextRow($Dialog, [string]$Caption, [string]$Text, [int]$Y) {
     $box
 }
 
+# The Parsec peer ID field of an edit dialog with a note under it; moves $Y below them and returns the field
+function Add-MainParsecRow($Dialog, [string]$PeerId, [ref]$Y) {
+    $T = $script:MT
+    $box = Add-MainTextRow $Dialog 'Parsec peer ID (optional)' $PeerId $Y.Value
+    $note = 'Used by the red Parsec button. The peer ID of the Parsec host, for example from parsec.app or the host''s Parsec log. Empty: the button only opens Parsec.'
+    $Dialog.Controls.Add((New-UiLabel $note $script:MDlg.X ($Y.Value + 62) $script:MDlg.W 50 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
+    $Y.Value += 118
+    $box
+}
+
 # Two toggles side by side; returns the left one and the right one
 function Add-MainTogglePair($Dialog, [string]$LeftText, $Left, [string]$RightText, $Right, [int]$Y) {
     $half = [int](($script:MDlg.W - 8) / 2)
@@ -937,6 +950,8 @@ function Show-UiVmDialog($Item) {
     $boxRdpUser = Add-MainTextRow $d 'Remote Desktop user (optional)' $s.RdpUser $y; $y += $row
     $rdpFields = Add-MainRdpFields $d ([ref]$y) $s 'Share with the VM'
     Add-MainDivider $d $y; $y += $pad
+    $boxParsec = Add-MainParsecRow $d $s.ParsecPeerId ([ref]$y)
+    Add-MainDivider $d $y; $y += $pad
     $forward = if ($null -ne $s.SshForwardAgent) { [bool]$s.SshForwardAgent } else { [bool](Get-HvmConfig $script:UiConfig).SshForwardAgent }
     $sshBoxes = Add-MainSshFields $d $x $y $w $true $s.SshUser $s.SshPort $s.SshKeyFile $forward
     $d.Controls.Add((New-UiLabel 'Used by the SSH button. Empty fields fall back to the SSH settings in Settings.' $x ($y + $sshBoxes.Height) $w 36 $script:MfSmall $T.Muted $T.Back 'TopLeft'))
@@ -949,14 +964,15 @@ function Show-UiVmDialog($Item) {
             $name = $boxName.Text.Trim(); $scriptPath = $boxScript.Text.Trim()
             $sshUser = $sshBoxes.User.Text.Trim(); $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
             $rdp = Get-MainRdpValues $rdpFields $boxRdpUser.Text.Trim()
-            $problem = Get-UiVmProblem $name $Item.Name $scriptPath $rdp.RdpUser $rdp.Drives
+            $parsecPeer = $boxParsec.Text.Trim()
+            $problem = Get-UiVmProblem $name $Item.Name $scriptPath $rdp.RdpUser $rdp.Drives $parsecPeer
             if (-not $problem) { $problem = Get-UiSshInputProblem $sshUser $sshPort $sshKey }
             if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
             if ($name -ne $Item.Name) {
                 try { Rename-VM -Name $Item.Name -NewName $name -ErrorAction Stop }
                 catch { [void][System.Windows.Forms.MessageBox]::Show($d, "Could not rename the VM:`n$($_.Exception.Message)", $d.Text, 'OK', 'Error'); continue }
             }
-            Set-UiVmSetting $Item.Name $name $scriptPath $tGpu.Checked $sshUser $(if ($sshPort) { [int]$sshPort } else { 0 }) $sshKey $sshBoxes.Forward.Checked $rdp
+            Set-UiVmSetting $Item.Name $name $scriptPath $tGpu.Checked $sshUser $(if ($sshPort) { [int]$sshPort } else { 0 }) $sshKey $sshBoxes.Forward.Checked $rdp $parsecPeer
             return $true
         }
     } finally { $d.Dispose() }
@@ -978,6 +994,8 @@ function Show-UiConnectionDialog($Item) {
     $boxUser = Add-MainTextRow $d 'User (optional)' $(if ($isNew) { '' } else { $Item.User }) $y; $y += $row
     $rdpFields = Add-MainRdpFields $d ([ref]$y) $rdpOptions 'Share with the remote computer'
     Add-MainDivider $d $y; $y += $pad
+    $boxParsec = Add-MainParsecRow $d $(if ($isNew) { '' } else { $Item.ParsecPeerId }) ([ref]$y)
+    Add-MainDivider $d $y; $y += $pad
     $sshBoxes = Add-MainSshFields $d $x $y $w $false '' ([int](& $pick $Item.Port 0)) ([string](& $pick $Item.KeyFile '')) ([bool](& $pick $Item.ForwardAgent ([bool]$g.SshForwardAgent)))
     $y += $sshBoxes.Height + 8
     Complete-MainDialog $d $boxName $y $(if ($isNew) { 'Create' } else { 'Save' }) $(if ($isNew) { '' } else { "Delete the connection '$($Item.Name)'?" })
@@ -989,7 +1007,8 @@ function Show-UiConnectionDialog($Item) {
             $name = $boxName.Text.Trim(); $addr = $boxAddr.Text.Trim(); $user = $boxUser.Text.Trim(); $rdp = Get-MainRdpValues $rdpFields $user; $drives = $rdp.Drives
             $sshPort = $sshBoxes.Port.Text.Trim(); $sshKey = $sshBoxes.Key.Text.Trim()
             $existing = @(Get-UiCustom)
-            $problem = Get-UiConnectionProblem $name $addr $user $drives $existing $(if ($isNew) { '' } else { $Item.Name })
+            $parsecPeer = $boxParsec.Text.Trim()
+            $problem = Get-UiConnectionProblem $name $addr $user $drives $existing $(if ($isNew) { '' } else { $Item.Name }) $parsecPeer
             # the user is shared with Remote Desktop, which allows spaces: it is checked when SSH connects
             if (-not $problem) { $problem = Get-UiSshInputProblem '' $sshPort $sshKey }
             if ($problem) { [void][System.Windows.Forms.MessageBox]::Show($d, $problem, $d.Text, 'OK', 'Warning'); continue }
@@ -998,6 +1017,7 @@ function Show-UiConnectionDialog($Item) {
                 Port = $(if ($sshPort) { [int]$sshPort } else { 0 }); KeyFile = $sshKey; ForwardAgent = $sshBoxes.Forward.Checked
                 Fullscreen = $rdp.Fullscreen; Multimon = $rdp.Multimon; Clipboard = $rdp.Clipboard
                 Microphone = $rdp.Microphone; Printers = $rdp.Printers; Smartcards = $rdp.Smartcards; Webauthn = $rdp.Webauthn; Drives = $drives
+                ParsecPeerId = $parsecPeer
             }
             if (-not $isNew -and $Item.Hidden) { $entry | Add-Member -NotePropertyName Hidden -NotePropertyValue $true }      # and stays hidden if it was
             if ($isNew) { Save-UiCustom (@($existing) + $entry) }
