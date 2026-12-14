@@ -1,0 +1,382 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Makes a VM ready for Parsec without anybody signing in: installs Parsec VDD, signs a user in by itself, and keeps
+    the Parsec VDD app running.
+
+.DESCRIPTION
+    Run this INSIDE the VM (the guest), from an elevated PowerShell. It does what the Parsec VDD README advises for
+    "Headless before user login" (https://github.com/nomi-san/parsec-vdd):
+
+    1. Installs the dependency: the ParsecVDisplay app (to Program Files\ParsecVDisplay) and the Parsec Virtual Display
+       driver, from the pinned release below. The download is checked against its SHA-256 before anything runs.
+    2. Allows signing in with a password: turns off "For improved security, only allow Windows Hello sign-in", which
+       stops Windows from signing a user in by itself.
+    3. Turns on auto sign-in for the given account. The password is kept as the LSA secret Windows reads for this
+       (like Sysinternals Autologon does), never as plain text in the registry.
+    4. Registers a Task Scheduler task that starts the app in the tray when that user signs in, and starts it again
+       within a minute whenever it is not running. The app's "Fallback display" and "Keep screen on" options are
+       turned on for that user.
+
+    Undo it with -Remove (turns auto sign-in off, deletes the task and allows Windows Hello-only sign-in again; the app
+    and the driver stay installed).
+
+    From the host you can also run it through PowerShell Direct, without opening the VM:
+        Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1 `
+            -ArgumentList (Get-Credential)
+
+.PARAMETER Credential
+    The account to sign in automatically, with its password. The user name can be "user", ".\user", "DOMAIN\user", or
+    the e-mail of a Microsoft account. Asked for when not given (the current user is suggested).
+
+.PARAMETER InstallDir
+    Where the app goes. Default: %ProgramFiles%\ParsecVDisplay (only administrators can change it there, and the task
+    runs the app with the user's highest rights).
+
+.PARAMETER TaskName
+    The name of the Task Scheduler task. Default: "Parsec VDD (headless)".
+
+.PARAMETER Remove
+    Undo the sign-in changes and delete the task.
+
+.PARAMETER SkipInstall
+    Do not install or update the app and the driver (they must already be in -InstallDir).
+
+.PARAMETER SkipCredentialCheck
+    Do not check the password with Windows before saving it (for an account Windows cannot check offline).
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)][pscredential]$Credential,
+    [string]$InstallDir,                 # the defaults are in Invoke-PhMain
+    [string]$TaskName,
+    [switch]$Remove,
+    [switch]$SkipInstall,
+    [switch]$SkipCredentialCheck
+)
+
+$script:PhWinlogonKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+$script:PhPasswordLessKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device'
+$script:PhProfileListKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+$script:PhUsersRoot = 'Registry::HKEY_USERS'
+
+# The pinned dependency: the portable release of the ParsecVDisplay app. The zip holds the app and the signed Parsec VDD
+# driver setup. To update it, change all of these together (Sha256 is Get-FileHash of the downloaded zip).
+function Get-PhDependency {
+    [pscustomobject]@{
+        Name        = 'ParsecVDisplay'
+        Version     = '0.45.1'
+        Url         = 'https://github.com/nomi-san/parsec-vdd/releases/download/v0.45.1/ParsecVDisplay-v0.45-portable.zip'
+        FileName    = 'ParsecVDisplay-v0.45-portable.zip'
+        Sha256      = '9792E4121D85ED3E4C40C2D8BA36EC8657E13227A8357D719D923E801238CCDD'
+        AppExe      = 'ParsecVDisplay.exe'
+        DriverSetup = 'parsec-vdd-0.45.0.0.exe'
+        HardwareId  = 'Root\Parsec\VDA'
+        SettingsKey = 'SOFTWARE\ParsecVDisplay'
+    }
+}
+
+function Test-PhSha256([string]$Path, [string]$Expected) {
+    if (-not $Expected -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq $Expected.Trim().ToUpperInvariant()
+}
+
+function Test-PhAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# The Windows calls PowerShell has no command for: the LSA secret that holds the auto sign-in password, and checking a
+# password. Returned as an object so the tests can hand in a fake one.
+function Get-PhNative {
+    if (-not ('ParsecHeadless.Native' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+namespace ParsecHeadless {
+    public class Native {
+        [StructLayout(LayoutKind.Sequential)]
+        struct LsaString { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct LsaAttributes { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+        [DllImport("advapi32.dll")] static extern uint LsaOpenPolicy(IntPtr system, ref LsaAttributes attributes, uint access, out IntPtr policy);
+        [DllImport("advapi32.dll")] static extern uint LsaStorePrivateData(IntPtr policy, ref LsaString key, IntPtr data);
+        [DllImport("advapi32.dll")] static extern uint LsaClose(IntPtr policy);
+        [DllImport("advapi32.dll")] static extern int LsaNtStatusToWinError(uint status);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool LogonUser(string user, string domain, string password, int type, int provider, out IntPtr token);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+
+        const uint PolicyCreateSecret = 0x20;
+        const uint StatusObjectNameNotFound = 0xC0000034;
+
+        static LsaString ToLsa(string s) {
+            var r = new LsaString();
+            r.Buffer = Marshal.StringToHGlobalUni(s);
+            r.Length = (ushort)(s.Length * 2);
+            r.MaximumLength = (ushort)(s.Length * 2 + 2);
+            return r;
+        }
+
+        // Stores an LSA private secret; a null value deletes it.
+        public void StoreSecret(string name, string value) {
+            var attributes = new LsaAttributes();
+            attributes.Length = Marshal.SizeOf(typeof(LsaAttributes));
+            IntPtr policy;
+            uint status = LsaOpenPolicy(IntPtr.Zero, ref attributes, PolicyCreateSecret, out policy);
+            if (status != 0) throw new Win32Exception(LsaNtStatusToWinError(status));
+            var key = ToLsa(name);
+            var data = new LsaString();
+            IntPtr dataPtr = IntPtr.Zero;
+            try {
+                if (value != null) {
+                    data = ToLsa(value);
+                    dataPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(LsaString)));
+                    Marshal.StructureToPtr(data, dataPtr, false);
+                }
+                status = LsaStorePrivateData(policy, ref key, dataPtr);
+                if (status != 0 && !(value == null && status == StatusObjectNameNotFound))
+                    throw new Win32Exception(LsaNtStatusToWinError(status));
+            } finally {
+                Marshal.FreeHGlobal(key.Buffer);
+                if (data.Buffer != IntPtr.Zero) {
+                    Marshal.Copy(new byte[data.MaximumLength], 0, data.Buffer, data.MaximumLength);
+                    Marshal.FreeHGlobal(data.Buffer);
+                }
+                if (dataPtr != IntPtr.Zero) Marshal.FreeHGlobal(dataPtr);
+                LsaClose(policy);
+            }
+        }
+
+        // True when Windows accepts the password for an interactive sign-in.
+        public bool ValidateLogon(string user, string domain, string password) {
+            IntPtr token;
+            if (!LogonUser(user, domain, password, 2, 0, out token)) return false;
+            CloseHandle(token);
+            return true;
+        }
+    }
+}
+'@
+    }
+    New-Object ParsecHeadless.Native
+}
+
+# "user", ".\user", "DOMAIN\user" or "someone@example.com" (a Microsoft account) -> the domain and user name Winlogon
+# wants. A bare or ".\" name is an account of this computer.
+function Split-PhUserName([string]$UserName, [string]$ComputerName = $env:COMPUTERNAME) {
+    $name = "$UserName".Trim()
+    if (-not $name) { throw 'A user name is needed.' }
+    if ($name.Contains('\')) {
+        $domain, $user = $name.Split([char]'\', 2)
+        if (-not $domain -or -not $user -or $user.Contains('\')) { throw "'$UserName' is not a valid user name. Use user, DOMAIN\user or an e-mail address." }
+        if ($domain -eq '.') { $domain = $ComputerName }
+    } elseif ($name.Contains('@')) {
+        $domain, $user = 'MicrosoftAccount', $name
+    } else {
+        $domain, $user = $ComputerName, $name
+    }
+    if ($user.IndexOfAny([char[]]'/[]:;|=,+*?<>"') -ge 0) { throw "'$UserName' has characters a Windows user name cannot have." }
+    [pscustomobject]@{ Domain = $domain; User = $user }
+}
+
+# The account's SID and the name Windows knows it by (for a Microsoft account, the local name, e.g. PC\sandr).
+function Resolve-PhAccount([string]$Domain, [string]$User) {
+    try {
+        $sid = (New-Object Security.Principal.NTAccount($Domain, $User)).Translate([Security.Principal.SecurityIdentifier])
+    } catch {
+        throw "The account '$Domain\$User' was not found on this computer."
+    }
+    [pscustomobject]@{ Sid = $sid.Value; Name = $sid.Translate([Security.Principal.NTAccount]).Value }
+}
+
+function Test-PhDriverInstalled {
+    $hwid = (Get-PhDependency).HardwareId
+    $found = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+        @($_.HardwareID) -contains $hwid -or "$($_.FriendlyName)" -like 'Parsec Virtual Display*' })
+    $found.Count -gt 0
+}
+
+# Installs (or updates) the app into InstallDir and the driver if it is missing. Returns the path of the app.
+function Install-PhParsecVdd([string]$InstallDir, $Dependency) {
+    if (-not $Dependency) { $Dependency = Get-PhDependency }
+    $exe = Join-Path $InstallDir $Dependency.AppExe
+    $marker = Join-Path $InstallDir '.version'
+    $current = (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $marker) -and
+        ("$(Get-Content -LiteralPath $marker -Raw)".Trim() -eq $Dependency.Version)
+    if ($current) {
+        Write-Host "$($Dependency.Name) $($Dependency.Version) is already in $InstallDir."
+    } else {
+        $work = Join-Path ([IO.Path]::GetTempPath()) ("parsec-vdd-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        try {
+            $zip = Join-Path $work $Dependency.FileName
+            Write-Host "Downloading $($Dependency.Name) $($Dependency.Version)..."
+            Invoke-WebRequest -Uri $Dependency.Url -OutFile $zip -UseBasicParsing -ErrorAction Stop
+            if (-not (Test-PhSha256 $zip $Dependency.Sha256)) { throw "The download of $($Dependency.Url) does not match its pinned SHA-256; nothing was installed." }
+            Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($Dependency.AppExe)) -ErrorAction SilentlyContinue | Stop-Process -Force
+            New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+            Expand-Archive -LiteralPath $zip -DestinationPath $InstallDir -Force
+            Set-Content -LiteralPath $marker -Value $Dependency.Version
+            Write-Host "Installed $($Dependency.Name) to $InstallDir."
+        } finally {
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if (Test-PhDriverInstalled) {
+        Write-Host 'The Parsec Virtual Display driver is installed.'
+    } else {
+        $setup = Join-Path $InstallDir $Dependency.DriverSetup
+        if (-not (Test-Path -LiteralPath $setup)) { throw "The driver setup $setup is missing. Run this again without -SkipInstall." }
+        Write-Host 'Installing the Parsec Virtual Display driver...'
+        $p = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+        if ($p.ExitCode -ne 0) { throw "The driver setup failed (exit code $($p.ExitCode))." }
+        if (-not (Test-PhDriverInstalled)) { throw 'The driver setup finished, but the Parsec Virtual Display adapter was not found.' }
+    }
+    $exe
+}
+
+# 0 lets a password sign in (and auto sign-in) work; 2 is the Windows default with "only allow Windows Hello sign-in".
+function Set-PhPasswordLess([ValidateSet(0, 2)][int]$Value) {
+    if (-not (Test-Path -LiteralPath $script:PhPasswordLessKey)) { New-Item -Path $script:PhPasswordLessKey -Force | Out-Null }
+    New-ItemProperty -LiteralPath $script:PhPasswordLessKey -Name 'DevicePasswordLessBuildVersion' -Value $Value -PropertyType DWord -Force | Out-Null
+}
+
+function Remove-PhWinlogonValues([string[]]$Names) {
+    $props = Get-ItemProperty -LiteralPath $script:PhWinlogonKey -ErrorAction Stop
+    foreach ($n in $Names) {
+        if ($null -ne $props.$n) { Remove-ItemProperty -LiteralPath $script:PhWinlogonKey -Name $n }
+    }
+}
+
+function Enable-PhAutoSignIn($Account, [string]$Password, $Native) {
+    $Native.StoreSecret('DefaultPassword', $Password)
+    Set-ItemProperty -LiteralPath $script:PhWinlogonKey -Name 'DefaultUserName' -Value $Account.User -Type String
+    Set-ItemProperty -LiteralPath $script:PhWinlogonKey -Name 'DefaultDomainName' -Value $Account.Domain -Type String
+    Set-ItemProperty -LiteralPath $script:PhWinlogonKey -Name 'AutoAdminLogon' -Value '1' -Type String
+    # a plain-text DefaultPassword would win over the secret, and AutoLogonCount would turn auto sign-in off again
+    Remove-PhWinlogonValues @('DefaultPassword', 'AutoLogonCount')
+}
+
+function Disable-PhAutoSignIn($Native) {
+    Set-ItemProperty -LiteralPath $script:PhWinlogonKey -Name 'AutoAdminLogon' -Value '0' -Type String
+    $Native.StoreSecret('DefaultPassword', $null)
+    Remove-PhWinlogonValues @('DefaultPassword')
+}
+
+function Invoke-PhReg([string[]]$Arguments) {
+    & (Join-Path $env:SystemRoot 'System32\reg.exe') @Arguments 2>&1 | Out-Null
+    $LASTEXITCODE
+}
+
+function Get-PhProfilePath([string]$Sid) {
+    $p = Get-ItemProperty -LiteralPath (Join-Path $script:PhProfileListKey $Sid) -ErrorAction SilentlyContinue
+    if ($p) { [Environment]::ExpandEnvironmentVariables("$($p.ProfileImagePath)") }
+}
+
+# Turns on the app's "Fallback display" (add a virtual display when no monitor is found) and "Keep screen on" for the
+# account, in its own registry hive (loaded for the moment when the account is not signed in).
+function Set-PhAppSettings([string]$Sid, $Dependency) {
+    if (-not $Dependency) { $Dependency = Get-PhDependency }
+    $root = Join-Path $script:PhUsersRoot $Sid
+    $loaded = Test-Path -LiteralPath $root
+    if (-not $loaded) {
+        $profilePath = Get-PhProfilePath $Sid
+        $hive = if ($profilePath) { Join-Path $profilePath 'NTUSER.DAT' }
+        if (-not $hive -or -not (Test-Path -LiteralPath $hive)) {
+            Write-Warning 'The account has not signed in on this computer yet, so the app options were not set. Run this again after it has.'
+            return $false
+        }
+        if ((Invoke-PhReg @('load', 'HKU\ParsecHeadless', $hive)) -ne 0) {
+            Write-Warning "Could not open $hive, so the app options were not set."
+            return $false
+        }
+        $root = Join-Path $script:PhUsersRoot 'ParsecHeadless'
+    }
+    try {
+        $key = Join-Path $root $Dependency.SettingsKey
+        if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
+        foreach ($n in 'FallbackDisplay', 'KeepScreenOn') {
+            New-ItemProperty -LiteralPath $key -Name $n -Value 1 -PropertyType DWord -Force | Out-Null
+        }
+    } finally {
+        if (-not $loaded) {
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()          # let go of the hive before it is unloaded
+            if ((Invoke-PhReg @('unload', 'HKU\ParsecHeadless')) -ne 0) { Write-Warning 'Could not unload the user hive HKU\ParsecHeadless; it goes away at the next restart.' }
+        }
+    }
+    $true
+}
+
+# The task: at the user's sign-in, start the app in the tray; check every minute and start it again when it is not
+# running (a second copy is never started while one runs).
+function Register-PhParsecTask([string]$TaskName, [string]$AppExe, [string]$UserName) {
+    $action = New-ScheduledTaskAction -Execute $AppExe -Argument '-silent' -WorkingDirectory (Split-Path -Parent $AppExe)
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $UserName
+    $trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)).Repetition
+    $principal = New-ScheduledTaskPrincipal -UserId $UserName -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
+        -Description 'Keeps the Parsec VDD app (virtual displays for Parsec) running for the auto sign-in user.' -Force | Out-Null
+}
+
+function Unregister-PhParsecTask([string]$TaskName) {
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        return $true
+    }
+    $false
+}
+
+function Invoke-PhMain {
+    param(
+        [pscredential]$Credential,
+        [string]$InstallDir = (Join-Path $env:ProgramFiles 'ParsecVDisplay'),
+        [ValidateNotNullOrEmpty()][string]$TaskName = 'Parsec VDD (headless)',
+        [switch]$Remove,
+        [switch]$SkipInstall,
+        [switch]$SkipCredentialCheck,
+        $Native
+    )
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-PhAdmin)) { throw 'Run this from an elevated PowerShell (Run as administrator).' }
+    if (-not $Native) { $Native = Get-PhNative }
+
+    if ($Remove) {
+        if (Unregister-PhParsecTask $TaskName) { Write-Host "Deleted the task '$TaskName'." }
+        Disable-PhAutoSignIn $Native
+        Set-PhPasswordLess 2
+        Write-Host 'Auto sign-in is off and Windows Hello-only sign-in is allowed again. The app and the driver are still installed.'
+        return
+    }
+
+    if (-not $Credential) {
+        $Credential = Get-Credential -UserName ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -Message 'The account to sign in automatically'
+        if (-not $Credential) { throw 'No account was given.' }
+    }
+    $account = Split-PhUserName $Credential.UserName
+    $resolved = Resolve-PhAccount $account.Domain $account.User
+    $password = $Credential.GetNetworkCredential().Password
+    if (-not $SkipCredentialCheck) {
+        $checkDomain = if ($account.Domain -eq 'MicrosoftAccount') { $null } else { $account.Domain }
+        if (-not $Native.ValidateLogon($account.User, $checkDomain, $password)) {
+            throw "Windows did not accept the password for '$($Credential.UserName)'. Nothing was changed. (Use -SkipCredentialCheck to save it anyway.)"
+        }
+    }
+
+    $exe = if ($SkipInstall) { Join-Path $InstallDir (Get-PhDependency).AppExe } else { Install-PhParsecVdd $InstallDir }
+    if (-not (Test-Path -LiteralPath $exe)) { throw "The app was not found at $exe." }
+
+    Set-PhPasswordLess 0
+    Write-Host 'Password sign-in is allowed.'
+    Enable-PhAutoSignIn $account $password $Native
+    Write-Host "Auto sign-in is on for $($account.Domain)\$($account.User)."
+    if (Set-PhAppSettings $resolved.Sid) { Write-Host "Turned on the app's Fallback display and Keep screen on for $($resolved.Name)." }
+    Register-PhParsecTask $TaskName $exe $resolved.Name
+    Write-Host "Registered the task '$TaskName': it starts the app at sign-in and restarts it within a minute."
+    try { Start-ScheduledTask -TaskName $TaskName } catch { Write-Warning "The task was not started now ($($_.Exception.Message)); it starts at the next sign-in." }
+}
+
+if ($MyInvocation.InvocationName -ne '.') { Invoke-PhMain @PSBoundParameters }

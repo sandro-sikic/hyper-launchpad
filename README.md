@@ -65,6 +65,40 @@ have its code run as administrator.
 - Host names, user names and key paths are checked for characters that a shell or terminal could misread before an
   SSH session starts.
 
+## Parsec in a VM (headless)
+
+[Parsec VDD](https://github.com/nomi-san/parsec-vdd) gives a VM virtual displays for Parsec, but its app only runs once a
+user is signed in ("Headless before user login" in its README). `src\guest\Enable-ParsecHeadless.ps1` sets a VM up for
+that. Run it **inside the VM**, from an elevated PowerShell:
+
+```powershell
+.\Enable-ParsecHeadless.ps1                      # asks for the account to sign in automatically
+.\Enable-ParsecHeadless.ps1 -Remove              # undo it (the app and the driver stay installed)
+```
+
+It:
+
+1. installs the dependency, Parsec VDD (the pinned release below), to `Program Files\ParsecVDisplay`, and its driver;
+2. allows password sign-in (turns off "only allow Windows Hello sign-in", which blocks auto sign-in);
+3. turns on auto sign-in for the account; the password is kept as an LSA secret, as Sysinternals Autologon does, not in
+   plain text in the registry;
+4. registers the Task Scheduler task *Parsec VDD (headless)*. It starts the app in the tray when that user signs in, and
+   starts it again within a minute if it stops. It also turns on the app's *Fallback display* and *Keep screen on*.
+
+From the host it can also run through PowerShell Direct:
+`Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1 -ArgumentList (Get-Credential)`.
+The first credential signs in to the VM, and the second is the account to sign in automatically.
+
+Auto sign-in means anyone who can open the VM's console gets that user's desktop. On a Hyper-V host, only the host's
+administrators can open it.
+
+### Dependencies
+
+| Dependency | Version | Pinned in |
+|------------|---------|-----------|
+| [Parsec VDD](https://github.com/nomi-san/parsec-vdd) (`ParsecVDisplay-v0.45-portable.zip`: the app and the signed driver setup `parsec-vdd-0.45.0.0.exe`) | 0.45.1 | `Get-PhDependency` in `src\guest\Enable-ParsecHeadless.ps1` (URL and SHA-256; the download is refused if it does not match) |
+
+To update it, change the version, URL, file names and SHA-256 there together.
 ## Tests
 
 The tests need **PowerShell 7** (`pwsh`) and **Pester 5** (Windows ships Pester 3):
@@ -74,8 +108,8 @@ Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser -SkipPublisherCheck
 pwsh -File src\tests\Run-Tests.ps1
 ```
 
-All tests must pass and coverage of `HyperVManager.Core.ps1`, `HyperVManager.Platform.ps1` and
-`HyperVManager.UiLogic.ps1` must be 100%. To enforce that when committing: `git config core.hooksPath .githooks`.
+All tests must pass and coverage of `HyperVManager.Core.ps1`, `HyperVManager.Platform.ps1`,
+`HyperVManager.UiLogic.ps1` and `guest\Enable-ParsecHeadless.ps1` must be 100%. To enforce that when committing: `git config core.hooksPath .githooks`.
 
 ## Layout
 
@@ -92,4 +126,5 @@ not committed), the git files (`.gitignore`, `.gitattributes`, `.githooks\`) and
 | `assets\icon.ico` | the app icon (`tools\New-AppIcon.ps1` draws it) |
 | `launcher\Launcher.cs` | the source of `Hyper-V Manager.exe` (`tools\Build-Launcher.ps1` builds it) |
 | `tools\` | install, uninstall, icon and launcher scripts |
+| `guest\` | scripts to run inside a VM (`Enable-ParsecHeadless.ps1`) |
 | `tests\` | Pester tests |

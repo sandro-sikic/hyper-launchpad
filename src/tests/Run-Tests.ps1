@@ -16,6 +16,7 @@ $cfg.CodeCoverage.Enabled = $true
 $cfg.CodeCoverage.Path = @(
     (Join-Path $PSScriptRoot '..' 'HyperVManager.Core.ps1'),
     (Join-Path $PSScriptRoot '..' 'HyperVManager.Platform.ps1'),
-    (Join-Path $PSScriptRoot '..' 'HyperVManager.UiLogic.ps1'))
+    (Join-Path $PSScriptRoot '..' 'HyperVManager.UiLogic.ps1'),
+    (Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1'))
 $cfg.CodeCoverage.CoveragePercentTarget = 100
 Invoke-Pester -Configuration $cfg
