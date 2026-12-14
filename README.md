@@ -99,47 +99,40 @@ have its code run as administrator.
 - Host names, user names and key paths are checked for characters that a shell or terminal could misread before an
   SSH session starts.
 
-## Parsec in a VM (headless)
+## Parsec in a VM (virtual display)
 
-[Parsec VDD](https://github.com/nomi-san/parsec-vdd) gives a VM virtual displays for Parsec, but its app only runs once a
-user is signed in ("Headless before user login" in its README). `src\guest\Enable-ParsecHeadless.ps1` sets a VM up for
-that. Run it **inside the VM**, from an elevated PowerShell:
+Parsec needs a display to show. A VM only has the Hyper-V monitor, whose resolution cannot follow the Parsec client.
+[ParsecVDA - Always Connected](https://github.com/timminator/ParsecVDA-Always-Connected) is a Windows service that adds
+a [Parsec VDD](https://github.com/nomi-san/parsec-vdd) virtual display at boot, before anybody signs in, next to the
+Hyper-V monitor, and adds it again after sleep or a driver crash. `src\guest\Enable-ParsecHeadless.ps1` sets it up. Run
+it **inside the VM**, from an elevated PowerShell:
 
 ```powershell
-.\Enable-ParsecHeadless.ps1                                # asks for the account to sign in automatically
-.\Enable-ParsecHeadless.ps1 -Resolution 2560x1440@60       # also sets the resolution of the virtual display
-.\Enable-ParsecHeadless.ps1 -Remove                        # undo it (the app and the driver stay installed)
+.\Enable-ParsecHeadless.ps1             # install it and make the Parsec display the main display
+.\Enable-ParsecHeadless.ps1 -Remove     # uninstall it (the driver stays installed)
 ```
 
 It:
 
-1. installs the dependency, Parsec VDD (the pinned release below), to `Program Files\ParsecVDisplay`, and its driver;
-2. allows password sign-in (turns off "only allow Windows Hello sign-in", which blocks auto sign-in);
-3. turns on auto sign-in for the account; the password is kept as an LSA secret, as Sysinternals Autologon does, not in
-   plain text in the registry;
-4. registers the Task Scheduler task *Parsec VDD (headless)*. It starts the app in the tray when that user signs in, and
-   starts it again within a minute if it stops. It also turns on the app's *Fallback display* and *Keep screen on*;
-5. turns off the **Microsoft Hyper-V Video** adapter inside Windows. The app's *Fallback display* only adds a virtual
-   display when Windows has no monitor at all, and the Hyper-V monitor always counts as one, so without this step no
-   virtual display is ever added. With it off, the Parsec virtual display is the only monitor from sign-in on, whether
-   or not anybody connects, and Parsec finds it ready;
-6. saves the resolution given with `-Resolution` (one of the driver's built-in modes, `WIDTHxHEIGHT@HZ`, e.g.
-   `1920x1080@60` or `3840x2160@144`) and registers the task *Parsec VDD (resolution)*. At each sign-in it runs a copy
-   of the script saved next to the app with `-ApplyResolution`: it waits for the virtual display and sets that mode.
-   Without `-Resolution`, a resolution saved before is kept (it is in `HKLM\SOFTWARE\HyperLaunchpad\ParsecVdd`).
+1. removes what older versions of this script set up, when it is there: the tasks *Parsec VDD (headless)* and *Parsec
+   VDD (resolution)*, auto sign-in and its saved password, and the "only allow Windows Hello sign-in" change. It turns
+   the **Microsoft Hyper-V Video** adapter back on if they turned it off;
+2. installs ParsecVDA - Always Connected (the pinned release below). Its installer is self-signed, so its signature
+   proves nothing: the download is refused unless its SHA-256 matches. The installer also installs the Parsec Virtual
+   Display driver; that step is skipped when the driver is there;
+3. gives its folder (`Program Files\ParsecVDA - Always Connected`) the usual Program Files permissions. Its installer
+   lets Everyone change that folder, while the service runs from it as SYSTEM;
+4. makes sure the service *ParsecVDA - Always Connected* (`ParsecVDAAC`) starts with Windows and is running;
+5. makes the Parsec virtual display the main display, so Parsec and the sign-in screen use it. This only works from a
+   signed-in desktop (the helper window below); Windows keeps it for the next boots. Otherwise do it once in
+   *Settings > Display*.
 
-**What still works with Hyper-V Video off:** Remote Desktop (Hyper Launchpad's Connect button) and Hyper-V Enhanced
-Session bring their own display and are not affected. Only the basic Hyper-V console (VMConnect without Enhanced
-Session) stays black once Windows has started; the boot screen still shows. Use `-KeepHyperVVideo` to leave the adapter
-on (then no virtual display is added by itself). `-Remove` turns it back on. If Windows cannot be reached any other
-way, turn it back on from the host:
-`Invoke-Command -VMName <vm> -Credential (Get-Credential) { Get-PnpDevice -FriendlyName 'Microsoft Hyper-V Video' | Enable-PnpDevice -Confirm:$false }`.
+Nobody has to sign in: Parsec can connect at the Windows sign-in screen. Remote Desktop and the Hyper-V console keep
+working as before. In Parsec on the VM, keep *Settings > Host > Fallback to Virtual Display* off (the service adds the
+display) and *Privacy Mode* off (Parsec VDD does not work with it).
 
-Keep Parsec's *Privacy Mode* off: Parsec VDD does not work with it (see the Parsec VDD README).
-
-From the host it can also run through PowerShell Direct:
-`Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1 -ArgumentList (Get-Credential)`.
-The first credential signs in to the VM, and the second is the account to sign in automatically.
+From the host it can also run through PowerShell Direct (step 5 is then skipped):
+`Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1`.
 
 ### Hyper Launchpad Helper (window)
 
@@ -148,24 +141,18 @@ and run the .bat file there. It asks for administrator rights itself.
 
 - **Parsec > Download and install:** downloads the installer from `builds.parsec.app` and runs it, but only when it is validly
   signed by Parsec (its publisher is Unity Technologies SF, which owns Parsec).
-- **Parsec VDD > Download and install:** installs the newest Parsec VDD release from GitHub. It uses the SHA-256 that GitHub
-  publishes when there is one. A newer copy that is already installed is never replaced by an older one.
-- **Headless mode switch:** on runs the steps above and asks for the account to sign in automatically; off undoes them.
-- **Resolution and Hz lists:** the resolutions and refresh rates the Parsec VDD driver has. Turning headless mode on uses
-  the chosen one. While it is on, a new choice is saved and set on the virtual display in the background.
+- **Virtual display switch:** on runs the steps above; off uninstalls ParsecVDA - Always Connected.
 
-Each card shows what is installed and set up (the headless card also shows the virtual display's current mode and
-whether Hyper-V Video is on), and a log at the bottom shows each step.
-Auto sign-in means anyone who can open the VM's console gets that user's desktop. On a Hyper-V host, only the host's
-administrators can open it.
+Each card shows what is installed (the virtual display card also shows the display's mode, whether it is the main
+display, and whether Hyper-V Video is on), and a log at the bottom shows each step.
 
 ### Dependencies
 
 | Dependency | Version | Pinned in |
 |------------|---------|-----------|
-| [Parsec VDD](https://github.com/nomi-san/parsec-vdd) (`ParsecVDisplay-v0.45-portable.zip`: the app and the signed driver setup `parsec-vdd-0.45.0.0.exe`) | 0.45.1 | `Get-PhDependency` in `src\guest\Enable-ParsecHeadless.ps1` (URL and SHA-256; the download is refused if it does not match) |
+| [ParsecVDA - Always Connected](https://github.com/timminator/ParsecVDA-Always-Connected) (`ParsecVDA.-.Always.Connected-v1.4.1-setup-x64.exe`, which brings the Parsec VDD driver setup) | 1.4.1 | `Get-PhDependency` in `src\guest\Enable-ParsecHeadless.ps1` (URL and SHA-256; the download is refused if it does not match) |
 
-To update it, change the version, URL, file names and SHA-256 there together.
+To update it, change the version, URL, file name and SHA-256 there together.
 ## Tests
 
 The tests need **PowerShell 7** (`pwsh`) and **Pester 5** (Windows ships Pester 3):
