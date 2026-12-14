@@ -17,6 +17,7 @@ $cfg.CodeCoverage.Path = @(
     (Join-Path $PSScriptRoot '..' 'HyperLaunchpad.Core.ps1'),
     (Join-Path $PSScriptRoot '..' 'HyperLaunchpad.Platform.ps1'),
     (Join-Path $PSScriptRoot '..' 'HyperLaunchpad.UiLogic.ps1'),
-    (Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1'))
+    (Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1'),
+    (Join-Path $PSScriptRoot '..' 'tools' 'Build-Release.ps1'))
 $cfg.CodeCoverage.CoveragePercentTarget = 100
 Invoke-Pester -Configuration $cfg

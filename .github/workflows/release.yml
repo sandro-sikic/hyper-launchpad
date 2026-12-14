@@ -1,0 +1,43 @@
+# Publishes a GitHub release when a version tag is pushed:
+#   1. edit VERSION (e.g. 1.1.0) and commit it
+#   2. git tag v1.1.0 && git push origin v1.1.0
+# The tag must match VERSION. The tests (with 100% coverage) must pass, or nothing is released.
+# The release has hyper-launchpad.zip, hyper-launchpad-helper.zip and SHA256SUMS.txt (see src/tools/Build-Release.ps1).
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches VERSION
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "The tag $env:GITHUB_REF_NAME does not match VERSION ($version)." }
+
+      - name: Install Pester 5
+        shell: pwsh
+        run: Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+
+      - name: Run the tests
+        shell: pwsh
+        run: ./src/tests/Run-Tests.ps1
+
+      - name: Build the release files
+        shell: pwsh
+        run: ./src/tools/Build-Release.ps1 -OutDir dist -Tag $env:GITHUB_REF_NAME
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME dist/hyper-launchpad.zip dist/hyper-launchpad-helper.zip dist/SHA256SUMS.txt --title "Hyper Launchpad $env:GITHUB_REF_NAME" --generate-notes

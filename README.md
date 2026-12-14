@@ -4,22 +4,29 @@ A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines
 
 ## Install
 
-Paste a command into PowerShell. Both apps ask for administrator rights themselves.
+Each command downloads the [latest release](https://github.com/sandro-sikic/hyper-launchpad/releases/latest); nothing
+else (no Git) is needed. Paste it into **PowerShell run as administrator**: both apps run as administrator, so they are
+installed where only administrators can change them (see [Security](#security)). Run a command again to update. The
+version you have is shown at the bottom of *Settings*.
 
-**Hyper Launchpad (on the host).** This needs [Git](https://git-scm.com/download/win). It clones the repository to
-`%USERPROFILE%\hyper-launchpad` and starts the app. Run it again to update and start it.
-
-```powershell
-$d = "$env:USERPROFILE\hyper-launchpad"; if (Test-Path "$d\.git") { git -C $d pull --ff-only } else { git clone https://github.com/sandro-sikic/hyper-launchpad.git $d }; & "$d\Hyper Launchpad.bat"
-```
-
-**Hyper Launchpad Helper (inside a VM).** This needs no Git. It downloads the repository as a zip to
-`%USERPROFILE%\hyper-launchpad-main` and starts only the guest window, the [Hyper Launchpad Helper](#hyper-launchpad-helper-window).
-Run it again to update and start it.
+**Hyper Launchpad (on the host).** Installs the app to `Program Files\HyperLaunchpad` with
+`src\tools\Install-HyperLaunchpad.ps1` (settings in `%ProgramData%\HyperLaunchpad`, a Start Menu shortcut), then starts
+it. Close the app before updating it.
 
 ```powershell
-$ProgressPreference = 'SilentlyContinue'; $z = "$env:TEMP\hyper-launchpad.zip"; Invoke-WebRequest https://github.com/sandro-sikic/hyper-launchpad/archive/refs/heads/main.zip -OutFile $z -UseBasicParsing; Expand-Archive $z $env:USERPROFILE -Force; Remove-Item $z; & "$env:USERPROFILE\hyper-launchpad-main\src\guest\Hyper Launchpad Helper.bat"
+Set-ExecutionPolicy Bypass -Scope Process -Force; $ProgressPreference = 'SilentlyContinue'; $t = "$env:TEMP\hyper-launchpad-setup"; Remove-Item $t, "$t.zip" -Recurse -Force -ErrorAction SilentlyContinue; Invoke-WebRequest https://github.com/sandro-sikic/hyper-launchpad/releases/latest/download/hyper-launchpad.zip -OutFile "$t.zip" -UseBasicParsing; Expand-Archive "$t.zip" $t; & "$t\src\tools\Install-HyperLaunchpad.ps1"; Remove-Item $t, "$t.zip" -Recurse -Force; & "$env:ProgramFiles\HyperLaunchpad\Hyper Launchpad.exe"
 ```
+
+**Hyper Launchpad Helper (inside a VM).** Installs only the guest window, the
+[Hyper Launchpad Helper](#hyper-launchpad-helper-window), to `Program Files\HyperLaunchpadHelper` and starts it.
+
+```powershell
+$ProgressPreference = 'SilentlyContinue'; $d = "$env:ProgramFiles\HyperLaunchpadHelper"; $z = "$env:TEMP\hyper-launchpad-helper.zip"; Invoke-WebRequest https://github.com/sandro-sikic/hyper-launchpad/releases/latest/download/hyper-launchpad-helper.zip -OutFile $z -UseBasicParsing; Expand-Archive $z $d -Force; Remove-Item $z; & "$d\Hyper Launchpad Helper.bat"
+```
+
+Each release also has `SHA256SUMS.txt` with the SHA-256 of both zips.
+
+## Features
 
 - **Hyper-V VMs:** a live screen preview per VM, and Start / Connect, SSH, Stop and Edit.
   Start runs the VM's pre-launch script, prepares GPU pass-through (GPU partition adapter, a copy of the host GPU
@@ -147,12 +154,26 @@ pwsh -File src\tests\Run-Tests.ps1
 ```
 
 All tests must pass and coverage of `HyperLaunchpad.Core.ps1`, `HyperLaunchpad.Platform.ps1`,
-`HyperLaunchpad.UiLogic.ps1` and `guest\Enable-ParsecHeadless.ps1` must be 100%. To enforce that when committing: `git config core.hooksPath .githooks`.
+`HyperLaunchpad.UiLogic.ps1`, `guest\Enable-ParsecHeadless.ps1` and `tools\Build-Release.ps1` must be 100%. To enforce that when committing: `git config core.hooksPath .githooks`.
+
+## Releasing
+
+The version is in the `VERSION` file (it starts at 1.0.0). To release a new one:
+
+```powershell
+Set-Content VERSION 1.1.0; git commit -am "chore: release 1.1.0"; git tag v1.1.0; git push origin main v1.1.0
+```
+
+Pushing the tag runs the *Release* workflow (`.github\workflows\release.yml`) on GitHub. It checks that the tag matches
+`VERSION`, then runs the tests with coverage. If they all pass, it builds the files with `src\tools\Build-Release.ps1`
+and publishes a GitHub release with `hyper-launchpad.zip`, `hyper-launchpad-helper.zip` and `SHA256SUMS.txt`. If the
+tests fail, nothing is released. To build the same files locally: `pwsh -File src\tools\Build-Release.ps1` (into `dist\`).
 
 ## Layout
 
-The repository root holds only `Hyper Launchpad.exe` and `.bat` (the launchers), this README, `config.json` (your settings,
-not committed), the git files (`.gitignore`, `.gitattributes`, `.githooks\`) and the `src` folder:
+The repository root holds only `Hyper Launchpad.exe` and `.bat` (the launchers), this README, `VERSION`, `config.json`
+(your settings, not committed), the git files (`.gitignore`, `.gitattributes`, `.githooks\`, `.github\` with the release
+workflow) and the `src` folder:
 
 | Path (in `src\`) | What it is |
 |------|------------|
@@ -163,6 +184,6 @@ not committed), the git files (`.gitignore`, `.gitattributes`, `.githooks\`) and
 | `ui\Ui.Base.ps1`, `ui\Ui.MainWindow.ps1` | controls, background jobs, the window, Settings and the edit dialogs |
 | `assets\icon.ico` | the app icon (`tools\New-AppIcon.ps1` draws it) |
 | `launcher\Launcher.cs` | the source of `Hyper Launchpad.exe` (`tools\Build-Launcher.ps1` builds it) |
-| `tools\` | install, uninstall, icon and launcher scripts |
+| `tools\` | install, uninstall, icon, launcher and release (`Build-Release.ps1`) scripts |
 | `guest\` | scripts to run inside a VM: `Enable-ParsecHeadless.ps1` and the Hyper Launchpad Helper window (`HyperLaunchpadHelper.ps1`, `Hyper Launchpad Helper.bat`) |
 | `tests\` | Pester tests |
