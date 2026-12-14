@@ -310,6 +310,281 @@ Describe 'Set-PhHyperVVideo' {
     }
 }
 
+Describe 'Get-PhDisplayModes' {
+    BeforeAll { $modes = @(Get-PhDisplayModes) }
+    It 'has the 27 resolutions of the driver, from 4096x2160 down to 1280x720' {
+        $modes.Count | Should -Be 27
+        "$($modes[0].Width)x$($modes[0].Height)" | Should -Be '4096x2160'
+        "$($modes[-1].Width)x$($modes[-1].Height)" | Should -Be '1280x720'
+    }
+    It 'offers every refresh rate the driver has for 1920x1080 and 2560x1440' {
+        foreach ($r in '1920x1080', '2560x1440') {
+            ($modes | Where-Object { "$($_.Width)x$($_.Height)" -eq $r }).Rates | Should -Be @(24, 30, 60, 144, 240)
+        }
+    }
+    It 'offers only 60 Hz where the driver has nothing else' {
+        ($modes | Where-Object { $_.Width -eq 2880 -and $_.Height -eq 1800 }).Rates | Should -Be @(60)
+    }
+    It 'names the common resolutions' {
+        ($modes | Where-Object { $_.Width -eq 3840 -and $_.Height -eq 2160 }).Name | Should -Be '4K UHD'
+        ($modes | Where-Object { $_.Width -eq 1366 }).Name | Should -Be ''
+    }
+    It 'has every resolution once, from the widest down' {
+        @($modes | ForEach-Object { "$($_.Width)x$($_.Height)" } | Select-Object -Unique).Count | Should -Be $modes.Count
+        for ($i = 1; $i -lt $modes.Count; $i++) { $modes[$i].Width | Should -BeLessOrEqual $modes[$i - 1].Width }
+    }
+    It 'property: every mode has 60 Hz and only rates from 24 to 240, in order' {
+        foreach ($m in $modes) {
+            $m.Rates | Should -Contain 60
+            $m.Rates | ForEach-Object { $_ | Should -BeIn @(24, 30, 60, 144, 240) }
+            ($m.Rates -join ',') | Should -Be ((@($m.Rates) | Sort-Object) -join ',')
+            $m.Width | Should -BeGreaterThan $m.Height
+        }
+    }
+}
+
+Describe 'ConvertTo-PhDisplayMode and Format-PhDisplayMode' {
+    It 'reads a mode' {
+        $m = ConvertTo-PhDisplayMode '2560x1440@144'
+        $m.Width | Should -Be 2560; $m.Height | Should -Be 1440; $m.Hz | Should -Be 144
+    }
+    It 'reads spaces and an upper-case X' { Format-PhDisplayMode (ConvertTo-PhDisplayMode ' 3840 X 2160 @ 60 ') | Should -Be '3840x2160@60' }
+    It 'reads the smallest and the largest mode' {
+        (ConvertTo-PhDisplayMode '1280x720@240').Hz | Should -Be 240
+        (ConvertTo-PhDisplayMode '4096x2160@24').Width | Should -Be 4096
+    }
+    It 'refuses text that is not a mode' {
+        foreach ($bad in '', $null, '1920x1080', '1920*1080@60', 'x@60', '1920x1080@', 'axb@c', '1920x1080@60Hz', '-1920x1080@60', '1920x1080@60@60') {
+            { ConvertTo-PhDisplayMode $bad } | Should -Throw '*is not a resolution*'
+        }
+    }
+    It 'refuses a resolution the driver does not have' {
+        { ConvertTo-PhDisplayMode '1024x768@60' } | Should -Throw '*has no 1024x768 resolution*'
+        { ConvertTo-PhDisplayMode '1080x1920@60' } | Should -Throw '*has no 1080x1920*'
+    }
+    It 'refuses a refresh rate the resolution does not have, and names the ones it has' {
+        { ConvertTo-PhDisplayMode '1920x1080@75' } | Should -Throw '*only at 24, 30, 60, 144, 240 Hz, not 75 Hz*'
+        { ConvertTo-PhDisplayMode '2880x1800@144' } | Should -Throw '*only at 60 Hz*'
+        { ConvertTo-PhDisplayMode '1280x720@24' } | Should -Throw '*not 24 Hz*'
+    }
+    It 'formats a mode' { Format-PhDisplayMode ([pscustomobject]@{ Width = 1920; Height = 1080; Hz = 60 }) | Should -Be '1920x1080@60' }
+    It 'the default is a mode the driver has' { Format-PhDisplayMode (ConvertTo-PhDisplayMode (Get-PhDefaultResolution)) | Should -Be '1920x1080@60' }
+    It 'property: every mode of the driver formats and reads back to itself' {
+        foreach ($m in Get-PhDisplayModes) {
+            foreach ($hz in $m.Rates) {
+                $text = Format-PhDisplayMode ([pscustomobject]@{ Width = $m.Width; Height = $m.Height; Hz = $hz })
+                Format-PhDisplayMode (ConvertTo-PhDisplayMode $text) | Should -Be $text
+            }
+        }
+    }
+    It 'property: random modes are read exactly when the driver has them' {
+        $rng = New-Object Random 31
+        $known = @{}; foreach ($m in Get-PhDisplayModes) { foreach ($hz in $m.Rates) { $known["$($m.Width)x$($m.Height)@$hz"] = $true } }
+        $widths = @(1280, 1920, 2560, 3840, 1024, 4096, 2880); $heights = @(720, 1080, 1440, 2160, 768, 1800, 1600); $rates = @(24, 30, 50, 60, 75, 144, 165, 240)
+        for ($i = 0; $i -lt 300; $i++) {
+            $text = '{0}x{1}@{2}' -f $widths[$rng.Next($widths.Count)], $heights[$rng.Next($heights.Count)], $rates[$rng.Next($rates.Count)]
+            if ($known[$text]) { Format-PhDisplayMode (ConvertTo-PhDisplayMode $text) | Should -Be $text }
+            else { { ConvertTo-PhDisplayMode $text } | Should -Throw '*Parsec virtual display has*' }
+        }
+    }
+}
+
+Describe 'Get-PhSavedResolution and Set-PhSavedResolution' {
+    BeforeEach { $script:PhSettingsKey = "TestRegistry:\$([guid]::NewGuid().ToString('N'))\ParsecVdd" }
+    It 'saves a resolution, creating the key, and reads it back' {
+        Set-PhSavedResolution '2560x1440@60' | Should -Be '2560x1440@60'
+        Get-PhSavedResolution | Should -Be '2560x1440@60'
+        (Get-Item $script:PhSettingsKey).GetValueKind('Resolution') | Should -Be 'String'
+    }
+    It 'saves it in its usual spelling' {
+        Set-PhSavedResolution ' 3840 X 2160 @ 144 ' | Should -Be '3840x2160@144'
+        Get-PhSavedResolution | Should -Be '3840x2160@144'
+    }
+    It 'replaces a saved one' {
+        Set-PhSavedResolution '1920x1080@60' | Out-Null
+        Set-PhSavedResolution '1280x720@60' | Out-Null
+        Get-PhSavedResolution | Should -Be '1280x720@60'
+    }
+    It 'refuses to save a resolution the driver does not have, and keeps the old one' {
+        Set-PhSavedResolution '1920x1080@60' | Out-Null
+        { Set-PhSavedResolution '1920x1080@75' } | Should -Throw
+        Get-PhSavedResolution | Should -Be '1920x1080@60'
+    }
+    It 'reads nothing when none is saved' { Get-PhSavedResolution | Should -BeNullOrEmpty }
+    It 'reads nothing for a saved value that is not valid' {
+        New-Item -Path $script:PhSettingsKey -Force | New-ItemProperty -Name Resolution -Value 'garbage' | Out-Null
+        Get-PhSavedResolution | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-PhScreen' {
+    BeforeAll { $s = Get-PhScreen }
+    It 'compiles the helper type' { $s.GetType().FullName | Should -Be 'ParsecHeadless.Screen' }
+    It 'has Find, GetMode and SetMode' { ($s | Get-Member -Name Find, GetMode, SetMode).Count | Should -Be 3 }
+    It 'reuses the type when called again' { (Get-PhScreen).GetType() | Should -Be $s.GetType() }
+    It 'finds no display for a monitor that is not there' { $s.Find('NOSUCHMONITOR-' + [guid]::NewGuid().ToString('N')) | Should -BeNullOrEmpty }
+    It 'reads no mode and sets none for a display that is not there' {
+        $s.GetMode('\\.\NOSUCHDISPLAY99') | Should -BeNullOrEmpty
+        $s.SetMode('\\.\NOSUCHDISPLAY99', 1920, 1080, 60) | Should -Be -1
+    }
+    It 'reads the mode of the main display when there is one' {
+        $m = $s.GetMode($null)
+        if ($m) { $m.Count | Should -Be 3; $m[0] | Should -BeGreaterThan 0 } else { Set-ItResult -Inconclusive -Because 'this session has no display' }
+    }
+}
+
+Describe 'Get-PhVirtualDisplay' {
+    BeforeAll {
+        function New-FakeScreen($Device, $Mode) {
+            $f = [pscustomobject]@{ Device = $Device; Mode = $Mode; Asked = $null }
+            Add-Member -InputObject $f -MemberType ScriptMethod -Name Find -Value { param($id) $this.Asked = $id; $this.Device }
+            Add-Member -InputObject $f -MemberType ScriptMethod -Name GetMode -Value { param($d) $this.Mode }
+            $f
+        }
+    }
+    It 'returns the display and its mode' {
+        $d = Get-PhVirtualDisplay (New-FakeScreen '\\.\DISPLAY3' @(2560, 1440, 60))
+        $d.Device | Should -Be '\\.\DISPLAY3'
+        Format-PhDisplayMode $d | Should -Be '2560x1440@60'
+    }
+    It 'looks for the Parsec monitor' {
+        $f = New-FakeScreen $null $null
+        Get-PhVirtualDisplay $f | Out-Null
+        $f.Asked | Should -Be 'PSCCDD0'
+    }
+    It 'returns nothing without a virtual display' { Get-PhVirtualDisplay (New-FakeScreen $null @(1, 2, 3)) | Should -BeNullOrEmpty }
+    It 'returns nothing when its mode cannot be read' { Get-PhVirtualDisplay (New-FakeScreen '\\.\DISPLAY3' $null) | Should -BeNullOrEmpty }
+    It 'uses the real screen when none is given' {
+        Mock Get-PhScreen { New-FakeScreen '\\.\DISPLAY9' @(1920, 1080, 60) }
+        (Get-PhVirtualDisplay).Device | Should -Be '\\.\DISPLAY9'
+        Should -Invoke Get-PhScreen -Times 1
+    }
+}
+
+Describe 'Invoke-PhApplyResolution and Update-PhResolution' {
+    BeforeAll {
+        # A fake screen whose virtual display appears after $After lookups; records the modes set on it.
+        function New-FakeScreen([int]$After = 0, $Mode = @(1920, 1080, 60), [int]$Code = 0) {
+            $f = [pscustomobject]@{ Calls = 0; After = $After; Mode = $Mode; Code = $Code; Set = @() }
+            Add-Member -InputObject $f -MemberType ScriptMethod -Name Find -Value { param($id) $this.Calls++; if ($this.Calls -gt $this.After) { '\\.\DISPLAY2' } }
+            Add-Member -InputObject $f -MemberType ScriptMethod -Name GetMode -Value { param($d) $this.Mode }
+            Add-Member -InputObject $f -MemberType ScriptMethod -Name SetMode -Value { param($d, $w, $h, $hz) $this.Set += , @($d, $w, $h, $hz); $this.Code }
+            $f
+        }
+    }
+    BeforeEach {
+        $script:PhSettingsKey = "TestRegistry:\$([guid]::NewGuid().ToString('N'))\ParsecVdd"
+        Set-PhSavedResolution '2560x1440@144' | Out-Null
+        $script:clock = [datetime]'2026-01-01'
+        Mock Get-Date { $script:clock }
+        Mock Start-Sleep { $script:clock = $script:clock.AddSeconds($Seconds) }
+        Mock Write-Host { }
+        Mock Write-Warning { }
+    }
+    It 'sets the saved resolution on the virtual display' {
+        $f = New-FakeScreen
+        Invoke-PhApplyResolution $f | Should -BeTrue
+        $f.Set.Count | Should -Be 1
+        $f.Set[0] | Should -Be @('\\.\DISPLAY2', 2560, 1440, 144)
+    }
+    It 'waits for the virtual display to appear' {
+        $f = New-FakeScreen -After 5
+        Invoke-PhApplyResolution $f 60 | Should -BeTrue
+        Should -Invoke Start-Sleep -Times 5 -Exactly
+        $f.Set.Count | Should -Be 1
+    }
+    It 'gives up when the display does not appear in time' {
+        $f = New-FakeScreen -After 1000
+        Invoke-PhApplyResolution $f 10 | Should -BeFalse
+        Should -Invoke Start-Sleep -Times 10 -Exactly
+        $f.Set.Count | Should -Be 0
+        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*no Parsec virtual display*' }
+    }
+    It 'does not wait with a time limit of 0' {
+        Invoke-PhApplyResolution (New-FakeScreen -After 1) 0 | Should -BeFalse
+        Should -Invoke Start-Sleep -Times 0
+    }
+    It 'leaves a display that already has the resolution' {
+        $f = New-FakeScreen -Mode @(2560, 1440, 144)
+        Invoke-PhApplyResolution $f | Should -BeTrue
+        $f.Set.Count | Should -Be 0
+    }
+    It 'reports a mode Windows refuses' {
+        Invoke-PhApplyResolution (New-FakeScreen -Code -2) | Should -BeFalse
+        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*did not set 2560x1440@144*code -2*' }
+    }
+    It 'does nothing when no resolution is saved' {
+        $script:PhSettingsKey = 'TestRegistry:\Nothing'
+        $f = New-FakeScreen
+        Invoke-PhApplyResolution $f | Should -BeFalse
+        $f.Calls | Should -Be 0
+    }
+    It 'uses the real screen when none is given' {
+        Mock Get-PhScreen { New-FakeScreen -Mode @(2560, 1440, 144) }
+        Invoke-PhApplyResolution | Should -BeTrue
+        Should -Invoke Get-PhScreen -Times 1
+    }
+    It 'Update-PhResolution saves the new resolution and sets it now, without waiting' {
+        $f = New-FakeScreen
+        Update-PhResolution '3840x2160@60' $f
+        Get-PhSavedResolution | Should -Be '3840x2160@60'
+        $f.Set[0] | Should -Be @('\\.\DISPLAY2', 3840, 2160, 60)
+        Should -Invoke Start-Sleep -Times 0
+    }
+    It 'Update-PhResolution saves it even without a virtual display now' {
+        Update-PhResolution '1280x720@60' (New-FakeScreen -After 1)
+        Get-PhSavedResolution | Should -Be '1280x720@60'
+        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*next sign-in*' }
+    }
+    It 'Update-PhResolution refuses a resolution the driver does not have and keeps the saved one' {
+        $f = New-FakeScreen
+        { Update-PhResolution '1920x1080@75' $f } | Should -Throw
+        Get-PhSavedResolution | Should -Be '2560x1440@144'
+        $f.Set.Count | Should -Be 0
+    }
+    It 'property: always ends with the saved resolution on the display when it appears in time' {
+        $rng = New-Object Random 77
+        $all = foreach ($m in Get-PhDisplayModes) { foreach ($hz in $m.Rates) { "$($m.Width)x$($m.Height)@$hz" } }
+        for ($i = 0; $i -lt 40; $i++) {
+            $want = $all[$rng.Next($all.Count)]; $after = $rng.Next(0, 8); $limit = $rng.Next(0, 10)
+            Set-PhSavedResolution $want | Out-Null
+            $f = New-FakeScreen -After $after -Mode @(1, 1, 1)
+            $ok = Invoke-PhApplyResolution $f $limit
+            $ok | Should -Be ($after -le $limit)
+            if ($ok) { ('{1}x{2}@{3}' -f $f.Set[0]) | Should -Be $want }
+        }
+    }
+}
+
+Describe 'Save-PhScriptCopy' {
+    BeforeEach { $saved = $script:PhSelf }
+    AfterEach { $script:PhSelf = $saved }
+    It 'saves the text of this script next to the app' {
+        $p = Save-PhScriptCopy $TestDrive
+        $p | Should -Be (Join-Path $TestDrive 'Enable-ParsecHeadless.ps1')
+        Get-Content -LiteralPath $p -Raw | Should -Be $script:PhSelf
+    }
+    It 'saves the whole script, which can run the resolution task' {
+        $text = Get-Content -LiteralPath (Save-PhScriptCopy $TestDrive) -Raw
+        $text | Should -BeLike '*function Invoke-PhApplyResolution*'
+        $text | Should -BeLike '*Invoke-PhMain @PSBoundParameters*'
+        $text.Trim() | Should -Be (Get-Content (Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1') -Raw).Trim()
+    }
+    It 'saves it as plain ASCII' {
+        $p = Save-PhScriptCopy $TestDrive
+        @([IO.File]::ReadAllBytes($p) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
+    }
+    It 'replaces an older copy' {
+        Set-Content (Join-Path $TestDrive 'Enable-ParsecHeadless.ps1') 'old'
+        Get-Content (Save-PhScriptCopy $TestDrive) -Raw | Should -Not -Be "old`r`n"
+    }
+    It 'fails when the text of the script is not known' {
+        $script:PhSelf = ''
+        { Save-PhScriptCopy $TestDrive } | Should -Throw '*not known*'
+    }
+    It 'fails for a folder that does not exist' { { Save-PhScriptCopy (Join-Path $TestDrive 'none') } | Should -Throw }
+}
+
 Describe 'Install-PhParsecVdd' {
     BeforeEach {
         $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
@@ -656,6 +931,36 @@ Describe 'Register-PhParsecTask and Unregister-PhParsecTask' {
         Mock Register-ScheduledTask -RemoveParameterType Action, Trigger, Principal, Settings { throw 'Access is denied' }
         { Register-PhParsecTask 'T' 'C:\a\b.exe' 'PC\me' } | Should -Throw '*denied*'
     }
+    It 'the resolution task runs the saved script hidden with -ApplyResolution, from its folder' {
+        Register-PhResolutionTask 'R' 'C:\Program Files\ParsecVDisplay\Enable-ParsecHeadless.ps1' 'PC\me'
+        $a = $script:registered.Action
+        $a.Execute | Should -Be (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+        $a.Arguments | Should -Be '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\Program Files\ParsecVDisplay\Enable-ParsecHeadless.ps1" -ApplyResolution'
+        $a.WorkingDirectory | Should -Be 'C:\Program Files\ParsecVDisplay'
+    }
+    It 'the resolution task runs once at the sign-in of that user, as that user, without extra rights' {
+        Register-PhResolutionTask 'R' 'C:\a\s.ps1' 'PC\me'
+        $script:registered.Trigger.Kind | Should -Be 'logon'
+        $script:registered.Trigger.User | Should -Be 'PC\me'
+        $script:registered.Trigger.Repetition | Should -BeNullOrEmpty
+        $script:registered.Principal.UserId | Should -Be 'PC\me'
+        "$($script:registered.Principal.LogonType)" | Should -Be 'Interactive'
+        "$($script:registered.Principal.RunLevel)" | Should -Be 'Limited'
+    }
+    It 'the resolution task is stopped after 5 minutes and never runs twice at once' {
+        Register-PhResolutionTask 'R' 'C:\a\s.ps1' 'PC\me'
+        $script:registered.Settings.Limit | Should -Be (New-TimeSpan -Minutes 5)
+        "$($script:registered.Settings.Multiple)" | Should -Be 'IgnoreNew'
+    }
+    It 'the resolution task replaces one with the same name' {
+        Register-PhResolutionTask 'My resolution' 'C:\a\s.ps1' 'PC\me'
+        $script:registered.Name | Should -Be 'My resolution'
+        $script:registered.Force | Should -BeTrue
+    }
+    It 'the resolution task fails when Windows refuses it' {
+        Mock Register-ScheduledTask -RemoveParameterType Action, Trigger, Principal, Settings { throw 'Access is denied' }
+        { Register-PhResolutionTask 'R' 'C:\a\s.ps1' 'PC\me' } | Should -Throw '*denied*'
+    }
     It 'deletes an existing task and says so' {
         Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'T' } }
         Mock Unregister-ScheduledTask { }
@@ -691,8 +996,65 @@ Describe 'Invoke-PhMain' {
         Mock Start-ScheduledTask { }
         Mock Set-PhHyperVVideo { if ($Enabled) { 'On' } else { 'Off' } }
         Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 0 } }
+        Mock Save-PhScriptCopy { Join-Path $InstallDir 'Enable-ParsecHeadless.ps1' }
+        Mock Register-PhResolutionTask { }
+        Mock Set-PhSavedResolution { $Resolution }
+        Mock Get-PhSavedResolution { '2560x1440@60' }
+        Mock Invoke-PhApplyResolution { $true }
         Set-Content (Join-Path $TestDrive 'ParsecVDisplay.exe') 'app'
         $n = New-FakeNative
+    }
+    It 'saves the resolution, saves the script copy next to the app and registers the resolution task' {
+        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -Resolution '2560x1440@60' -ResolutionTaskName 'R'
+        Should -Invoke Set-PhSavedResolution -Times 1 -ParameterFilter { $Resolution -eq '2560x1440@60' }
+        Should -Invoke Save-PhScriptCopy -ParameterFilter { $InstallDir -eq $TestDrive.FullName -or $InstallDir -eq "$TestDrive" }
+        Should -Invoke Register-PhResolutionTask -ParameterFilter { $TaskName -eq 'R' -and $ScriptPath -like '*Enable-ParsecHeadless.ps1' -and $UserName -eq 'PC\me' }
+        Should -Invoke Start-ScheduledTask -ParameterFilter { $TaskName -eq 'R' }
+    }
+    It 'starts the resolution task only after the Hyper-V Video adapter is off' {
+        $script:order = @()
+        Mock Set-PhHyperVVideo { $script:order += 'video'; 'Off' }
+        Mock Start-ScheduledTask { $script:order += $TaskName }
+        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -TaskName 'T' -ResolutionTaskName 'R'
+        $script:order | Should -Be @('T', 'video', 'R')
+    }
+    It 'keeps the saved resolution when none is given' {
+        Invoke-PhMain -Credential (New-Cred 'me') -Native $n
+        Should -Invoke Set-PhSavedResolution -Times 0
+        Should -Invoke Register-PhResolutionTask -Times 1
+        Should -Invoke Write-Host -ParameterFilter { "$Object" -like "*sets 2560x1440@60 on the virtual display*" }
+    }
+    It 'registers the resolution task but does not start it when no resolution is saved' {
+        Mock Get-PhSavedResolution { $null }
+        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -ResolutionTaskName 'R'
+        Should -Invoke Register-PhResolutionTask -Times 1
+        Should -Invoke Start-ScheduledTask -Times 0 -ParameterFilter { $TaskName -eq 'R' }
+        Should -Invoke Write-Host -ParameterFilter { "$Object" -like '*sets the saved resolution*' }
+    }
+    It 'stops before any change for a resolution the driver does not have' {
+        foreach ($bad in '1234x567@60', '1920x1080@75', 'big', '1920x1080') {
+            { Invoke-PhMain -Credential (New-Cred 'me') -Native $n -Resolution $bad } | Should -Throw
+        }
+        Should -Invoke Install-PhParsecVdd -Times 0
+        Should -Invoke Enable-PhAutoSignIn -Times 0
+    }
+    It 'warns but succeeds when the resolution task cannot start now' {
+        Mock Start-ScheduledTask { throw 'not signed in' } -ParameterFilter { $TaskName -eq 'R' }
+        { Invoke-PhMain -Credential (New-Cred 'me') -Native $n -ResolutionTaskName 'R' } | Should -Not -Throw
+        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*resolution task was not started*' }
+    }
+    It 'only sets the resolution with -ApplyResolution, without admin rights or any other change' {
+        Mock Test-PhAdmin { $false }
+        $screen = [pscustomobject]@{ Fake = 1 }
+        Invoke-PhMain -ApplyResolution -Screen $screen
+        Should -Invoke Invoke-PhApplyResolution -Times 1 -ParameterFilter { $Screen.Fake -eq 1 }
+        Should -Invoke Install-PhParsecVdd -Times 0
+        Should -Invoke Register-PhResolutionTask -Times 0
+    }
+    It '-Remove deletes the resolution task too' {
+        Invoke-PhMain -Remove -TaskName 'T' -ResolutionTaskName 'R' -Native $n
+        Should -Invoke Unregister-PhParsecTask -ParameterFilter { $TaskName -eq 'R' }
+        Should -Invoke Write-Host -ParameterFilter { "$Object" -eq "Deleted the task 'R'." }
     }
     It 'turns the Hyper-V Video adapter off, after the task is there' {
         $script:order = @()
@@ -824,6 +1186,13 @@ Describe 'the script file' {
     It 'runs Invoke-PhMain with its parameters when started (an empty task name stops it before any change)' {
         $path = Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1'
         { & $path -TaskName '' -Remove } | Should -Throw '*TaskName*'
+    }
+    It 'knows its own text when dot-sourced' { $script:PhSelf | Should -BeLike '*function Invoke-PhMain*' }
+    It 'its saved copy runs the resolution step without admin rights (in Windows PowerShell 5.1)' {
+        $copy = Save-PhScriptCopy $TestDrive
+        $out = & (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') -NoProfile -ExecutionPolicy Bypass -Command "& '$copy' -ApplyResolution 6>&1 3>&1" 2>&1
+        $LASTEXITCODE | Should -Be 0
+        "$out" | Should -Match 'resolution|virtual display'
     }
     It 'is plain ASCII, so Windows PowerShell 5.1 reads it right without a BOM' {
         $bytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1'))

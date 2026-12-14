@@ -302,6 +302,19 @@ Describe 'Get-PhStatus' {
         Mock Get-PhParsecClientPath { 'C:\Program Files\Parsec\parsecd.exe' }
         Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName } }
         Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 22 } }
+        Mock Get-PhVirtualDisplay { [pscustomobject]@{ Device = '\\.\DISPLAY2'; Width = 2560; Height = 1440; Hz = 60 } }
+        Mock Get-PhSavedResolution { '2560x1440@60' }
+    }
+    It 'reports the mode of the virtual display and the saved resolution' {
+        $s = Get-PhStatus
+        $s.Display | Should -Be '2560x1440@60'
+        $s.Resolution | Should -Be '2560x1440@60'
+    }
+    It 'reports no virtual display when there is none or it cannot be read' {
+        Mock Get-PhVirtualDisplay { }
+        (Get-PhStatus).Display | Should -BeNullOrEmpty
+        Mock Get-PhVirtualDisplay { throw 'no access' }
+        (Get-PhStatus).Display | Should -BeNullOrEmpty
     }
     It 'reports the state of the Hyper-V Video adapter' {
         (Get-PhStatus).HyperVVideo | Should -Be 'Off'
@@ -374,11 +387,19 @@ Describe 'Format-PhStatus' {
         (Format-PhStatus (New-Status @{ Task = $false; Headless = $false })).Headless | Should -BeLike 'Off (auto sign-in is on, but the task is missing)'
         (Format-PhStatus (New-Status @{ AutoSignIn = $false; Headless = $false })).Headless | Should -BeLike 'Off (the task is there, but auto sign-in is off)'
     }
-    It 'describes the Hyper-V Video adapter' {
-        (Format-PhStatus (New-Status @{ HyperVVideo = 'Off' })).Display | Should -Be 'Hyper-V Video off'
-        (Format-PhStatus (New-Status @{ HyperVVideo = 'On' })).Display | Should -Be 'Hyper-V Video on'
-        (Format-PhStatus (New-Status @{ HyperVVideo = $null })).Display | Should -Be 'No Hyper-V Video'
-        (Format-PhStatus (New-Status)).Display | Should -Be 'No Hyper-V Video'
+    It 'describes the virtual display and the Hyper-V Video adapter' {
+        (Format-PhStatus (New-Status @{ Display = '2560x1440@60'; HyperVVideo = 'Off' })).Display | Should -Be 'Virtual display 2560x1440@60, Hyper-V Video off'
+        (Format-PhStatus (New-Status @{ Display = $null; HyperVVideo = 'On' })).Display | Should -Be 'No virtual display, Hyper-V Video on'
+    }
+    It 'leaves out the Hyper-V Video adapter when there is none' {
+        (Format-PhStatus (New-Status @{ Display = '1920x1080@60'; HyperVVideo = $null })).Display | Should -Be 'Virtual display 1920x1080@60'
+        (Format-PhStatus (New-Status)).Display | Should -Be 'No virtual display'
+    }
+    It 'shows both a virtual display and an adapter that is on' {
+        (Format-PhStatus (New-Status @{ Display = '3840x2160@144'; HyperVVideo = 'On' })).Display | Should -Be 'Virtual display 3840x2160@144, Hyper-V Video on'
+    }
+    It 'treats an unknown adapter state as no adapter' {
+        (Format-PhStatus (New-Status @{ HyperVVideo = 'Weird' })).Display | Should -Be 'No virtual display'
     }
     It 'names no user when it is not known' { (Format-PhStatus (New-Status @{ User = $null })).Headless | Should -Be 'On: signs in the saved user and keeps the app running' }
     It 'starts with On only when headless mode is on (the window sets the switch from it)' {

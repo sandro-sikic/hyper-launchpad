@@ -22,6 +22,8 @@
        the Parsec virtual display is the only monitor, from sign-in on, so Parsec finds it ready. Remote Desktop and
        Hyper-V Enhanced Session do not use this adapter and keep working; only the basic Hyper-V console (VMConnect
        without Enhanced Session) stays black once Windows has started. Keep it with -KeepHyperVVideo.
+    6. Saves the resolution of the virtual display (-Resolution, e.g. 2560x1440@60) and registers a second task that
+       sets it at each sign-in, once the virtual display is there. A copy of this script next to the app does that.
 
     Undo it with -Remove (turns auto sign-in off, deletes the task, allows Windows Hello-only sign-in again and turns
     the Hyper-V Video adapter back on; the app and the driver stay installed).
@@ -52,6 +54,13 @@
 
 .PARAMETER KeepHyperVVideo
     Leave the Hyper-V Video adapter on (step 5 is skipped). The app then adds no virtual display by itself.
+
+.PARAMETER Resolution
+    The resolution and refresh rate of the virtual display, as WIDTHxHEIGHT@HZ (e.g. 1920x1080@60, 3840x2160@144); one
+    of the display modes the Parsec VDD driver has built in. Without it, a resolution saved before is kept.
+
+.PARAMETER ApplyResolution
+    Only set the saved resolution on the virtual display, waiting for it to appear (what the resolution task runs).
 #>
 [CmdletBinding()]
 param(
@@ -61,9 +70,16 @@ param(
     [switch]$Remove,
     [switch]$SkipInstall,
     [switch]$SkipCredentialCheck,
-    [switch]$KeepHyperVVideo
+    [switch]$KeepHyperVVideo,
+    [string]$Resolution,
+    [switch]$ApplyResolution
 )
 
+# The text of this script. A copy of it goes next to the app for the resolution task; this also works when the script
+# was sent with Invoke-Command -FilePath, where there is no file to copy.
+$script:PhSelf = "$($MyInvocation.MyCommand.ScriptBlock)"
+$script:PhSettingsKey = 'HKLM:\SOFTWARE\HyperLaunchpad\ParsecVdd'               # the saved resolution
+$script:PhMonitorId = 'PSCCDD0'                                                 # the monitor of a Parsec virtual display
 $script:PhHyperVVideoId = 'VMBUS\{DA0A7802-E377-4AAC-8E77-0558EB1073F8}'     # the hardware id of Hyper-V synthetic video
 
 $script:PhWinlogonKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
@@ -238,6 +254,169 @@ function Set-PhHyperVVideo([bool]$Enabled) {
     $state
 }
 
+# The display modes the Parsec VDD driver has built in ("Preset display modes" in its README): one entry per
+# resolution, with its common name and its refresh rates.
+function Get-PhDisplayModes {
+    $all = '24,30,60,144,240'; $high = '60,144,240'
+    @(
+        @(4096, 2160, 'DCI 4K', $all), @(3840, 2160, '4K UHD', $all), @(3840, 1600, 'UltraWide', $all),
+        @(3840, 1080, 'UltraWide', $all), @(3440, 1440, 'UltraWide', $all), @(3240, 2160, '', '60'),
+        @(3200, 1800, '3K', $all), @(3000, 2000, '', '60'), @(2880, 1800, '2.8K', '60'), @(2880, 1620, '2.8K', $all),
+        @(2736, 1824, '', '60'), @(2560, 1600, '2K', $all), @(2560, 1440, '2K', $all), @(2560, 1080, 'UltraWide', $all),
+        @(2496, 1664, '', '60'), @(2256, 1504, '', '60'), @(2048, 1152, '', $high), @(1920, 1200, 'FHD', $high),
+        @(1920, 1080, 'FHD', $all), @(1800, 1200, 'FHD', '60'), @(1680, 1050, 'HD+', $high), @(1600, 1200, 'HD+', $all),
+        @(1600, 900, 'HD+', $high), @(1440, 900, 'HD', $high), @(1366, 768, '', $high), @(1280, 800, 'HD', $high),
+        @(1280, 720, 'HD', $high)
+    ) | ForEach-Object {
+        [pscustomobject]@{ Width = $_[0]; Height = $_[1]; Name = $_[2]; Rates = [int[]]($_[3] -split ',') }
+    }
+}
+
+# The default resolution: what the driver itself uses.
+function Get-PhDefaultResolution { '1920x1080@60' }
+
+# "2560x1440@60" (spaces and an upper-case X are fine) -> the mode; throws for text that is not a mode the driver has.
+function ConvertTo-PhDisplayMode([string]$Text) {
+    $t = "$Text" -replace '\s', ''
+    if ($t -notmatch '^(\d{1,5})[xX](\d{1,5})@(\d{1,3})$') { throw "'$Text' is not a resolution. Write it as WIDTHxHEIGHT@HZ, for example $(Get-PhDefaultResolution)." }
+    $w, $h, $hz = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3]
+    $mode = Get-PhDisplayModes | Where-Object { $_.Width -eq $w -and $_.Height -eq $h }
+    if (-not $mode) { throw "The Parsec virtual display has no ${w}x$h resolution." }
+    if ($mode.Rates -notcontains $hz) { throw "The Parsec virtual display has ${w}x$h only at $($mode.Rates -join ', ') Hz, not $hz Hz." }
+    [pscustomobject]@{ Width = $w; Height = $h; Hz = $hz }
+}
+
+function Format-PhDisplayMode($Mode) { '{0}x{1}@{2}' -f $Mode.Width, $Mode.Height, $Mode.Hz }
+
+# The saved resolution ("2560x1440@60"), or $null when none is saved or it is not valid.
+function Get-PhSavedResolution {
+    $v = (Get-ItemProperty -LiteralPath $script:PhSettingsKey -ErrorAction SilentlyContinue).Resolution
+    if (-not $v) { return $null }
+    try { Format-PhDisplayMode (ConvertTo-PhDisplayMode $v) } catch { $null }
+}
+
+function Set-PhSavedResolution([string]$Resolution) {
+    $text = Format-PhDisplayMode (ConvertTo-PhDisplayMode $Resolution)
+    if (-not (Test-Path -LiteralPath $script:PhSettingsKey)) { New-Item -Path $script:PhSettingsKey -Force | Out-Null }
+    New-ItemProperty -LiteralPath $script:PhSettingsKey -Name 'Resolution' -Value $text -PropertyType String -Force | Out-Null
+    $text
+}
+
+# The Windows display calls PowerShell has no command for: find the display a monitor is on, read and set its mode.
+# Returned as an object so the tests can hand in a fake one.
+function Get-PhScreen {
+    if (-not ('ParsecHeadless.Screen' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace ParsecHeadless {
+    public class Screen {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DisplayDevice {
+            public int cb;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+            public int StateFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DevMode {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+            public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+            public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+            public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency, dmICMMethod, dmICMIntent,
+                dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string device, uint index, ref DisplayDevice info, uint flags);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int mode, ref DevMode info);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string device, ref DevMode mode, IntPtr hwnd, uint flags, IntPtr param);
+
+        const int AttachedToDesktop = 1, CurrentSettings = -1;
+        const int FieldWidth = 0x80000, FieldHeight = 0x100000, FieldFrequency = 0x400000;
+        const uint UpdateRegistry = 1;
+
+        // The display (\\.\DISPLAYn) showing a monitor whose id contains monitorId, or null.
+        public string Find(string monitorId) {
+            var adapter = new DisplayDevice(); adapter.cb = Marshal.SizeOf(adapter);
+            for (uint i = 0; EnumDisplayDevices(null, i, ref adapter, 0); i++) {
+                if ((adapter.StateFlags & AttachedToDesktop) == 0) continue;
+                var monitor = new DisplayDevice(); monitor.cb = Marshal.SizeOf(monitor);
+                for (uint j = 0; EnumDisplayDevices(adapter.DeviceName, j, ref monitor, 0); j++) {
+                    if ((monitor.DeviceID ?? "").IndexOf(monitorId, StringComparison.OrdinalIgnoreCase) >= 0) return adapter.DeviceName;
+                }
+            }
+            return null;
+        }
+
+        // { width, height, refresh rate } of a display, or null.
+        public int[] GetMode(string device) {
+            var m = new DevMode(); m.dmSize = (short)Marshal.SizeOf(m);
+            if (!EnumDisplaySettings(device, CurrentSettings, ref m)) return null;
+            return new int[] { m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency };
+        }
+
+        // Sets the mode and saves it for the display; returns the DISP_CHANGE code (0 = done).
+        public int SetMode(string device, int width, int height, int hz) {
+            var m = new DevMode(); m.dmSize = (short)Marshal.SizeOf(m);
+            if (!EnumDisplaySettings(device, CurrentSettings, ref m)) return -1;
+            m.dmPelsWidth = width; m.dmPelsHeight = height; m.dmDisplayFrequency = hz;
+            m.dmFields = FieldWidth | FieldHeight | FieldFrequency;
+            return ChangeDisplaySettingsEx(device, ref m, IntPtr.Zero, UpdateRegistry, IntPtr.Zero);
+        }
+    }
+}
+'@
+    }
+    New-Object ParsecHeadless.Screen
+}
+
+# The Parsec virtual display and its mode, or $null when there is none.
+function Get-PhVirtualDisplay($Screen) {
+    if (-not $Screen) { $Screen = Get-PhScreen }
+    $device = $Screen.Find($script:PhMonitorId)
+    if (-not $device) { return $null }
+    $m = $Screen.GetMode($device)
+    if (-not $m) { return $null }
+    [pscustomobject]@{ Device = $device; Width = $m[0]; Height = $m[1]; Hz = $m[2] }
+}
+
+# Sets the saved resolution on the virtual display, waiting up to TimeoutSeconds for it to appear (the app adds it a
+# moment after sign-in). Returns $true when the display has that resolution.
+function Invoke-PhApplyResolution($Screen, [int]$TimeoutSeconds = 120) {
+    $saved = Get-PhSavedResolution
+    if (-not $saved) { Write-Host 'No resolution is saved; nothing to set.'; return $false }
+    $mode = ConvertTo-PhDisplayMode $saved
+    if (-not $Screen) { $Screen = Get-PhScreen }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while (-not ($display = Get-PhVirtualDisplay $Screen) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+    if (-not $display) { Write-Warning "There is no Parsec virtual display now; $saved is set when it appears at the next sign-in."; return $false }
+    if ((Format-PhDisplayMode $display) -eq $saved) { Write-Host "The virtual display already runs at $saved."; return $true }
+    $code = $Screen.SetMode($display.Device, $mode.Width, $mode.Height, $mode.Hz)
+    if ($code -ne 0) { Write-Warning "Windows did not set $saved on the virtual display (code $code)."; return $false }
+    Write-Host "Set the virtual display to $saved."
+    $true
+}
+
+# Saves a new resolution and sets it now when the virtual display is there (the helper window runs this when the
+# resolution is changed while headless mode is on).
+function Update-PhResolution([string]$Resolution, $Screen) {
+    $text = Set-PhSavedResolution $Resolution
+    Write-Host "Saved the resolution $text."
+    Invoke-PhApplyResolution $Screen 0 | Out-Null
+}
+
+# Saves this script next to the app, where only administrators can change it, for the resolution task. Returns its path.
+function Save-PhScriptCopy([string]$InstallDir) {
+    if (-not $script:PhSelf) { throw 'The text of this script is not known, so it could not be saved for the resolution task.' }
+    $path = Join-Path $InstallDir 'Enable-ParsecHeadless.ps1'
+    [IO.File]::WriteAllText($path, $script:PhSelf, [Text.Encoding]::ASCII)
+    $path
+}
+
 # "0.45.1", "v0.46" or "1" -> a [version]; $null when it is not a version.
 function ConvertTo-PhVersion([string]$Text) {
     $t = "$Text".Trim().TrimStart('v', 'V')
@@ -391,6 +570,8 @@ function Get-PhStatus([string]$InstallDir, [string]$TaskName) {
         User       = if ($auto -and $wl.DefaultUserName) { "$($wl.DefaultDomainName)\$($wl.DefaultUserName)".TrimStart('\') } else { $null }
         Headless   = $task -and $auto
         HyperVVideo = Get-PhHyperVVideoState (Get-PhHyperVVideo)
+        Display    = $(try { $d = Get-PhVirtualDisplay; if ($d) { Format-PhDisplayMode $d } } catch { $null })
+        Resolution = Get-PhSavedResolution
     }
 }
 
@@ -404,10 +585,11 @@ function Format-PhStatus($Status) {
         elseif ($Status.AutoSignIn) { 'Off (auto sign-in is on, but the task is missing)' }
         elseif ($Status.Task) { 'Off (the task is there, but auto sign-in is off)' }
         else { 'Off' }
-    $display = switch ("$($Status.HyperVVideo)") {
-        'On' { 'Hyper-V Video on' }
-        'Off' { 'Hyper-V Video off' }
-        default { 'No Hyper-V Video' }
+    $display = if ($Status.Display) { "Virtual display $($Status.Display)" } else { 'No virtual display' }
+    $display += switch ("$($Status.HyperVVideo)") {
+        'On' { ', Hyper-V Video on' }
+        'Off' { ', Hyper-V Video off' }
+        default { '' }
     }
     [pscustomobject]@{ Vdd = $vdd; Parsec = $parsec; Headless = $headless; Display = $display }
 }
@@ -496,6 +678,20 @@ function Register-PhParsecTask([string]$TaskName, [string]$AppExe, [string]$User
         -Description 'Keeps the Parsec VDD app (virtual displays for Parsec) running for the auto sign-in user.' -Force | Out-Null
 }
 
+# The resolution task: at the user's sign-in, run the saved copy of this script with -ApplyResolution in a hidden
+# window. It waits for the virtual display and sets the saved resolution on it.
+function Register-PhResolutionTask([string]$TaskName, [string]$ScriptPath, [string]$UserName) {
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -ApplyResolution"
+    $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory (Split-Path -Parent $ScriptPath)
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $UserName
+    $principal = New-ScheduledTaskPrincipal -UserId $UserName -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
+        -Description 'Sets the saved resolution on the Parsec virtual display at sign-in.' -Force | Out-Null
+}
+
 function Unregister-PhParsecTask([string]$TaskName) {
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
@@ -513,15 +709,25 @@ function Invoke-PhMain {
         [switch]$SkipInstall,
         [switch]$SkipCredentialCheck,
         [switch]$KeepHyperVVideo,
-        $Native
+        [string]$Resolution,
+        [switch]$ApplyResolution,
+        [ValidateNotNullOrEmpty()][string]$ResolutionTaskName = 'Parsec VDD (resolution)',
+        $Native,
+        $Screen
     )
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'                  # Invoke-WebRequest is much slower with its progress bar
+    if ($ApplyResolution) {                                   # the resolution task: runs as the user, needs no admin rights
+        Invoke-PhApplyResolution $Screen | Out-Null
+        return
+    }
     if (-not (Test-PhAdmin)) { throw 'Run this from an elevated PowerShell (Run as administrator).' }
+    if ($Resolution) { ConvertTo-PhDisplayMode $Resolution | Out-Null }      # a wrong resolution stops before any change
     if (-not $Native) { $Native = Get-PhNative }
 
     if ($Remove) {
         if (Unregister-PhParsecTask $TaskName) { Write-Host "Deleted the task '$TaskName'." }
+        if (Unregister-PhParsecTask $ResolutionTaskName) { Write-Host "Deleted the task '$ResolutionTaskName'." }
         Disable-PhAutoSignIn $Native
         Set-PhPasswordLess 2
         Write-Host 'Auto sign-in is off and Windows Hello-only sign-in is allowed again. The app and the driver are still installed.'
@@ -555,10 +761,19 @@ function Invoke-PhMain {
     Write-Host "Registered the task '$TaskName': it starts the app at sign-in and restarts it within a minute."
     try { Start-ScheduledTask -TaskName $TaskName } catch { Write-Warning "The task was not started now ($($_.Exception.Message)); it starts at the next sign-in." }
 
+    if ($Resolution) { Write-Host "Saved the resolution $(Set-PhSavedResolution $Resolution)." }
+    $copy = Save-PhScriptCopy (Split-Path -Parent $exe)
+    Register-PhResolutionTask $ResolutionTaskName $copy $resolved.Name
+    $saved = Get-PhSavedResolution
+    Write-Host "Registered the task '$ResolutionTaskName': it sets $(if ($saved) { $saved } else { 'the saved resolution' }) on the virtual display at sign-in."
+
     if ($KeepHyperVVideo) {
         if ((Get-PhHyperVVideoState (Get-PhHyperVVideo)) -eq 'On') { Write-Warning 'The Hyper-V Video adapter stays on, so the app adds no virtual display by itself.' }
     } elseif ((Set-PhHyperVVideo $false) -eq 'Off') {
         Write-Host 'Turned off the Hyper-V Video adapter: the Parsec virtual display is the only monitor now. Remote Desktop and Enhanced Session still work; the basic Hyper-V console stays black.'
+    }
+    if ($saved) {
+        try { Start-ScheduledTask -TaskName $ResolutionTaskName } catch { Write-Warning "The resolution task was not started now ($($_.Exception.Message)); it runs at the next sign-in." }
     }
 }
 
