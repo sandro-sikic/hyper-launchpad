@@ -431,6 +431,9 @@ $script:MSettingGroups = @(
         @{ Key = 'RequireSecurePreLaunch'; Type = 'toggle'; Label = 'Only run protected pre-launch scripts'; Desc = 'This app runs as administrator, so a pre-launch script that any user can edit is a way to get code run as administrator. With this on, a script is only run when only administrators can change it and its folder.' },
         @{ Key = 'RemoveSigningCert'; Type = 'action'; Label = 'Signing certificate'; Button = 'Remove'; Desc = 'Signing Remote Desktop files makes this PC trust a local certificate. Remove it from the certificate stores here; it is created again the next time a file is signed unless signing is off.'; Run = { Invoke-MainRemoveSigningCert } },
         @{ Key = 'InstallStatus'; Type = 'info'; Label = 'Where this copy runs'; Desc = { Get-MainInstallNote } }
+    ) },
+    @{ Title = 'Info'; Items = @(
+        @{ Key = 'AppVersion'; Type = 'info'; Label = 'Version'; Desc = { Get-HvmAppVersion } }
     ) }
 )
 

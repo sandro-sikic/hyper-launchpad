@@ -62,7 +62,7 @@ function Protect-Folder([string]$Path) {
     }
 }
 
-$runtime = @('Hyper Launchpad.exe', 'Hyper Launchpad.bat', 'README.md')                  # the program itself is the src folder, without its tests and tools
+$runtime = @('Hyper Launchpad.exe', 'Hyper Launchpad.bat', 'README.md', 'VERSION') # the program itself is the src folder, without its tests and tools
 $srcFiles = @('HyperLaunchpad.ps1', 'HyperLaunchpad.Core.ps1', 'HyperLaunchpad.Platform.ps1', 'HyperLaunchpad.UiLogic.ps1')
 Write-Host "Installing to $InstallDir ..."
 if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }

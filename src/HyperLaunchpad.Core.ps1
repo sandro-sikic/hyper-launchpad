@@ -623,6 +623,16 @@ function Get-HvmInstallStatus([string]$Root = $PSScriptRoot, [string]$ConfigFile
     }
 }
 
+# The version of this copy, for the Settings page: the VERSION file in the folder above src (a release is built from the
+# tag that matches it). A git checkout may hold changes made after that version, so it says it is a development copy.
+function Get-HvmAppVersion([string]$Root) {
+    if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
+    $file = Join-Path $Root 'VERSION'
+    $version = if (Test-Path -LiteralPath $file -PathType Leaf) { "$(Get-Content -LiteralPath $file -Raw)".Trim() } else { '' }
+    if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$') { $version = 'unknown' }
+    if (Test-Path -LiteralPath (Join-Path $Root '.git')) { "$version (development copy)" } else { $version }
+}
+
 # ---------- run at startup ----------
 # "Run at startup" is a Task Scheduler task, not a value in config.json: it starts the app when the user signs in, with
 # administrator rights and so without a UAC prompt (a Startup folder shortcut or a Run registry value cannot do that).

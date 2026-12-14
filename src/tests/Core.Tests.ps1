@@ -1627,6 +1627,61 @@ Describe 'Test-HvmPathProtected' {
     }
 }
 
+Describe 'Get-HvmAppVersion' {
+    BeforeEach {
+        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory $root | Out-Null
+    }
+    It 'reads the VERSION file' {
+        Set-Content (Join-Path $root 'VERSION') '1.0.0'
+        Get-HvmAppVersion $root | Should -Be '1.0.0'
+    }
+    It 'ignores spaces and line endings around it' {
+        [IO.File]::WriteAllText((Join-Path $root 'VERSION'), "  2.10.3`r`n`r`n")
+        Get-HvmAppVersion $root | Should -Be '2.10.3'
+    }
+    It 'accepts a pre-release version' {
+        Set-Content (Join-Path $root 'VERSION') '1.1.0-beta.2'
+        Get-HvmAppVersion $root | Should -Be '1.1.0-beta.2'
+    }
+    It 'says when the copy is a git checkout (folder or worktree file)' {
+        Set-Content (Join-Path $root 'VERSION') '1.0.0'
+        New-Item -ItemType Directory (Join-Path $root '.git') | Out-Null
+        Get-HvmAppVersion $root | Should -Be '1.0.0 (development copy)'
+        $wt = Join-Path $TestDrive 'wt'; New-Item -ItemType Directory $wt | Out-Null
+        Set-Content (Join-Path $wt 'VERSION') '1.0.0'; Set-Content (Join-Path $wt '.git') 'gitdir: x'
+        Get-HvmAppVersion $wt | Should -Be '1.0.0 (development copy)'
+    }
+    It 'is unknown without a VERSION file' { Get-HvmAppVersion $root | Should -Be 'unknown' }
+    It 'is unknown when VERSION is a folder' {
+        New-Item -ItemType Directory (Join-Path $root 'VERSION') | Out-Null
+        Get-HvmAppVersion $root | Should -Be 'unknown'
+    }
+    It 'is unknown for an empty or malformed VERSION' {
+        foreach ($bad in '', 'v1.0.0', '1.0', '1.0.0.0', 'latest', '1.0.0-', '1.0.0 beta', "1.0.0`n2.0.0", '1.0.0-$(evil)') {
+            Set-Content (Join-Path $root 'VERSION') $bad
+            Get-HvmAppVersion $root | Should -Be 'unknown'
+        }
+    }
+    It 'says unknown (development copy) for a checkout without a VERSION file' {
+        New-Item -ItemType Directory (Join-Path $root '.git') | Out-Null
+        Get-HvmAppVersion $root | Should -Be 'unknown (development copy)'
+    }
+    It 'uses the folder above src by default, which holds this repository VERSION' {
+        $expected = "$(Get-Content (Join-Path $PSScriptRoot '..' '..' 'VERSION') -Raw)".Trim()
+        Get-HvmAppVersion | Should -BeLike "$expected*"
+    }
+    It 'property: gives back any valid version it reads' {
+        $rng = New-Object Random 21
+        for ($i = 0; $i -lt 100; $i++) {
+            $v = '{0}.{1}.{2}' -f $rng.Next(0, 1000), $rng.Next(0, 1000), $rng.Next(0, 1000)
+            if ($rng.Next(3) -eq 0) { $v += '-rc.' + $rng.Next(0, 99) }
+            Set-Content (Join-Path $root 'VERSION') $v
+            Get-HvmAppVersion $root | Should -Be $v
+        }
+    }
+}
+
 Describe 'Get-HvmInstallStatus' {
     It 'reports whether the scripts and the config are protected' {
         Mock Test-HvmPathProtected { $Path -eq 'C:\app' }
