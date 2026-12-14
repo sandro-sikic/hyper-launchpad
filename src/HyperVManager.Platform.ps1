@@ -39,3 +39,26 @@ function Get-HvmAcl([string]$Path) {
         })
     }
 }
+
+# The Task Scheduler task with this name, or $null
+function Get-HvmScheduledTask([string]$Name) { Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue }
+
+# DOMAIN\user of this process
+function Get-HvmCurrentUserName { [Security.Principal.WindowsIdentity]::GetCurrent().Name }
+
+# Makes (or replaces) a task that runs $Command (Execute, Arguments, WorkingDirectory) with administrator rights when
+# $User signs in. It may run on battery and is never stopped for running too long (the default limit is 3 days).
+function Register-HvmLogonTask([string]$Name, $Command, [string]$User) {
+    $actionArgs = @{ Execute = $Command.Execute; WorkingDirectory = $Command.WorkingDirectory }
+    if ($Command.Arguments) { $actionArgs.Argument = $Command.Arguments }
+    $action = New-ScheduledTaskAction @actionArgs
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
+    $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+    [void](Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Starts Hyper-V Manager when you sign in (Settings > Run at startup).' -Force)
+}
+
+# Removes a task (nothing happens when it is not there)
+function Unregister-HvmScheduledTask([string]$Name) {
+    if (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $Name -Confirm:$false }
+}

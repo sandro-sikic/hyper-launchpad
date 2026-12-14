@@ -621,6 +621,34 @@ function Get-HvmInstallStatus([string]$Root = $PSScriptRoot, [string]$ConfigFile
     }
 }
 
+# ---------- run at startup ----------
+# "Run at startup" is a Task Scheduler task, not a value in config.json: it starts the app when the user signs in, with
+# administrator rights and so without a UAC prompt (a Startup folder shortcut or a Run registry value cannot do that).
+$script:HvmStartupTaskName = 'Hyper-V Manager'
+
+# What the startup task runs: the launcher exe next to the src folder, or Windows PowerShell with the script when the
+# exe is missing or a settings file other than the default one is used (the launcher cannot pass that on)
+function Get-HvmStartupCommand([string]$Root = $PSScriptRoot, [string]$ConfigFile = '') {
+    $appDir = Split-Path -Parent $Root
+    $exe = Join-Path $appDir 'Hyper-V Manager.exe'
+    if (-not $ConfigFile -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        return [pscustomobject]@{ Execute = $exe; Arguments = ''; WorkingDirectory = $appDir }
+    }
+    $arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$(Join-Path $Root 'HyperVManager.ps1')`""
+    if ($ConfigFile) { $arguments += " -ConfigFile `"$ConfigFile`"" }
+    [pscustomobject]@{ Execute = 'powershell.exe'; Arguments = $arguments; WorkingDirectory = $appDir }
+}
+
+# $true when the startup task exists
+function Test-HvmStartupTask { [bool](Get-HvmScheduledTask $script:HvmStartupTaskName) }
+
+# Turns "Run at startup" on (makes or replaces the task, for $User or the current user, pointing at this copy) or off
+function Set-HvmStartupTask([bool]$Enabled, [string]$Root = $PSScriptRoot, [string]$ConfigFile = '', [string]$User = '') {
+    if (-not $Enabled) { Unregister-HvmScheduledTask $script:HvmStartupTaskName; return }
+    if (-not $User) { $User = Get-HvmCurrentUserName }
+    Register-HvmLogonTask $script:HvmStartupTaskName (Get-HvmStartupCommand $Root $ConfigFile) $User
+}
+
 # Waits until one of the VM's IPv4 addresses answers on a TCP port and returns that address. Progress goes to the
 # log every ~10 seconds, and a timeout says whether the VM never reported an address or nothing answered on the port.
 function Wait-HvmPort([string]$VMName, [int]$Port, [int]$WaitSeconds, [string]$What) {

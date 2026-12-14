@@ -12,6 +12,19 @@
         Set-Item -Path "function:global:$n" -Force -Value ([scriptblock]::Create(
             'param([Parameter(ValueFromPipeline)]$InputObject, $IsOffline, $IsReadOnly, [switch]$AssignDriveLetter) process {}'))
     }
+    # Task Scheduler cmdlets (ScheduledTasks module), with the parameters the app uses. Only where the real ones are
+    # missing (not Windows), and removed again in AfterAll: other test files mock the real ones with more parameters.
+    $script:taskStubs = @{
+        'Get-ScheduledTask'            = '[CmdletBinding()] param($TaskName)'
+        'Unregister-ScheduledTask'     = '[CmdletBinding(SupportsShouldProcess)] param($TaskName)'
+        'Register-ScheduledTask'       = '[CmdletBinding()] param($TaskName, $Action, $Trigger, $Principal, $Settings, $Description, [switch]$Force)'
+        'New-ScheduledTaskAction'      = '[CmdletBinding()] param($Execute, $Argument, $WorkingDirectory)'
+        'New-ScheduledTaskTrigger'     = '[CmdletBinding()] param([switch]$AtLogOn, $User)'
+        'New-ScheduledTaskPrincipal'   = '[CmdletBinding()] param($UserId, $LogonType, $RunLevel)'
+        'New-ScheduledTaskSettingsSet' = '[CmdletBinding()] param([switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, $ExecutionTimeLimit, $MultipleInstances)'
+    }
+    $script:taskStubbed = @($script:taskStubs.Keys | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
+    foreach ($n in $script:taskStubbed) { Set-Item -Path "function:global:$n" -Force -Value ([scriptblock]::Create($script:taskStubs[$n])) }
     . (Join-Path $PSScriptRoot '..' 'HyperVManager.Platform.ps1')
     . (Join-Path $PSScriptRoot '..' 'HyperVManager.Core.ps1')
 
@@ -28,6 +41,10 @@
         Add-Member -InputObject $p -MemberType ScriptMethod -Name Kill -Value { if ($this.KillThrows) { throw 'cannot kill' }; $this.Killed = $true }
         $p
     }
+}
+
+AfterAll {
+    foreach ($n in $script:taskStubbed) { Remove-Item -Path "function:global:$n" -ErrorAction SilentlyContinue }
 }
 
 Describe 'Get-HvmDefaultConfig' {
@@ -1842,5 +1859,251 @@ Describe 'Remote Desktop options helpers' {
             Connect-HvmVm 'vm' (New-Cfg @{ ConfigFile = $script:f })
             Read-RdpFile | Should -Contain 'drivestoredirect:s:A:'
         }
+    }
+}
+
+# ---------- run at startup (Task Scheduler) ----------
+
+Describe 'Get-HvmStartupCommand' {
+    BeforeEach {
+        $script:app = Join-Path $TestDrive "app $([guid]::NewGuid().ToString('N').Substring(0, 6))"
+        $script:src = Join-Path $script:app 'src'
+        New-Item -ItemType Directory -Path $script:src -Force | Out-Null
+        $script:exe = Join-Path $script:app 'Hyper-V Manager.exe'
+    }
+    It 'runs the launcher exe when it is next to the src folder' {
+        Set-Content -LiteralPath $script:exe -Value 'x'
+        $c = Get-HvmStartupCommand $script:src
+        $c.Execute | Should -Be $script:exe
+        $c.Arguments | Should -Be ''
+        $c.WorkingDirectory | Should -Be $script:app
+    }
+    It 'runs the script with Windows PowerShell when there is no launcher' {
+        $c = Get-HvmStartupCommand $script:src
+        $c.Execute | Should -Be 'powershell.exe'
+        $c.Arguments | Should -Be "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$(Join-Path $script:src 'HyperVManager.ps1')`""
+        $c.WorkingDirectory | Should -Be $script:app
+    }
+    It 'passes a settings file on, through PowerShell, even when the launcher is there' {
+        Set-Content -LiteralPath $script:exe -Value 'x'
+        $c = Get-HvmStartupCommand $script:src 'D:\My Settings\config.json'
+        $c.Execute | Should -Be 'powershell.exe'
+        $c.Arguments | Should -BeLike '*-File "*HyperVManager.ps1" -ConfigFile "D:\My Settings\config.json"'
+    }
+    It 'quotes a script path with spaces' {
+        $c = Get-HvmStartupCommand $script:src
+        $c.Arguments | Should -Match '-File "[^"]* [^"]*\\HyperVManager\.ps1"$'
+    }
+    It 'does not take a folder named like the launcher for the launcher' {
+        New-Item -ItemType Directory -Path $script:exe | Out-Null
+        (Get-HvmStartupCommand $script:src).Execute | Should -Be 'powershell.exe'
+    }
+    It 'adds no -ConfigFile when the settings file is empty' {
+        (Get-HvmStartupCommand $script:src '').Arguments | Should -Not -Match 'ConfigFile'
+    }
+    It 'defaults to the folder of the scripts' {
+        $c = Get-HvmStartupCommand
+        $c.WorkingDirectory | Should -Be (Split-Path -Parent (Resolve-Path (Join-Path $PSScriptRoot '..')).Path)
+    }
+    It 'property: for any folder and settings file, -ConfigFile is passed exactly when a settings file is given, and the exe only runs without one' {
+        $rng = New-Object System.Random 4711
+        $chars = 'abcXYZ019 _-.()'.ToCharArray()
+        for ($i = 0; $i -lt 200; $i++) {
+            $name = -join (1..($rng.Next(1, 12)) | ForEach-Object { $chars[$rng.Next($chars.Length)] })
+            $name = $name.Trim(' .'); if (-not $name) { $name = 'n' }
+            $app = Join-Path $TestDrive "p$i-$name"
+            $src = Join-Path $app 'src'
+            New-Item -ItemType Directory -Path $src -Force | Out-Null
+            $withExe = $rng.Next(2) -eq 1
+            if ($withExe) { Set-Content -LiteralPath (Join-Path $app 'Hyper-V Manager.exe') -Value 'x' }
+            $cfg = if ($rng.Next(2) -eq 1) { Join-Path $TestDrive "cfg $name.json" } else { '' }
+            $c = Get-HvmStartupCommand $src $cfg
+            $c.WorkingDirectory | Should -Be $app
+            ($c.Arguments -match ' -ConfigFile ') | Should -Be ([bool]$cfg)
+            if ($withExe -and -not $cfg) { $c.Execute | Should -Be (Join-Path $app 'Hyper-V Manager.exe'); $c.Arguments | Should -Be '' }
+            else {
+                $c.Execute | Should -Be 'powershell.exe'
+                $c.Arguments | Should -BeLike "*-File `"$([WildcardPattern]::Escape((Join-Path $src 'HyperVManager.ps1')))`"*"
+                ([regex]::Matches($c.Arguments, '"')).Count % 2 | Should -Be 0     # every quote is closed
+            }
+        }
+    }
+}
+
+Describe 'Test-HvmStartupTask' {
+    It 'is $true when the task exists' {
+        Mock Get-HvmScheduledTask { [pscustomobject]@{ TaskName = 'Hyper-V Manager' } }
+        Test-HvmStartupTask | Should -BeTrue
+    }
+    It 'is $false when there is no task' {
+        Mock Get-HvmScheduledTask { $null }
+        Test-HvmStartupTask | Should -BeFalse
+    }
+    It 'is $false when the lookup returns nothing at all' {
+        Mock Get-HvmScheduledTask { }
+        Test-HvmStartupTask | Should -BeFalse
+    }
+    It 'looks for the task by its name' {
+        Mock Get-HvmScheduledTask { $null }
+        Test-HvmStartupTask | Out-Null
+        Should -Invoke Get-HvmScheduledTask -Times 1 -ParameterFilter { $Name -eq 'Hyper-V Manager' }
+    }
+    It 'returns a plain boolean' {
+        Mock Get-HvmScheduledTask { [pscustomobject]@{} }
+        Test-HvmStartupTask | Should -BeOfType [bool]
+    }
+    It 'lets a failed lookup through' {
+        Mock Get-HvmScheduledTask { throw 'no task scheduler' }
+        { Test-HvmStartupTask } | Should -Throw 'no task scheduler'
+    }
+}
+
+Describe 'Set-HvmStartupTask' {
+    BeforeEach {
+        Mock Register-HvmLogonTask {}
+        Mock Unregister-HvmScheduledTask {}
+        Mock Get-HvmCurrentUserName { 'PC\me' }
+        Mock Get-HvmStartupCommand { [pscustomobject]@{ Execute = "x:$Root|$ConfigFile"; Arguments = ''; WorkingDirectory = 'w' } }
+    }
+    It 'makes the task for the given user, running this copy' {
+        Set-HvmStartupTask $true 'C:\App\src' '' 'PC\other'
+        Should -Invoke Register-HvmLogonTask -Times 1 -ParameterFilter { $Name -eq 'Hyper-V Manager' -and $User -eq 'PC\other' -and $Command.Execute -eq 'x:C:\App\src|' }
+        Should -Invoke Get-HvmCurrentUserName -Times 0
+    }
+    It 'uses the current user when none is given' {
+        Set-HvmStartupTask $true 'C:\App\src'
+        Should -Invoke Register-HvmLogonTask -Times 1 -ParameterFilter { $User -eq 'PC\me' }
+    }
+    It 'passes the settings file on to the command' {
+        Set-HvmStartupTask $true 'C:\App\src' 'D:\c.json'
+        Should -Invoke Register-HvmLogonTask -Times 1 -ParameterFilter { $Command.Execute -eq 'x:C:\App\src|D:\c.json' }
+    }
+    It 'defaults to the folder of the scripts' {
+        Set-HvmStartupTask $true
+        Should -Invoke Get-HvmStartupCommand -Times 1 -ParameterFilter { $Root -and (Test-Path -LiteralPath (Join-Path $Root 'HyperVManager.Core.ps1')) }
+    }
+    It 'removes the task when turned off, without making one' {
+        Set-HvmStartupTask $false 'C:\App\src'
+        Should -Invoke Unregister-HvmScheduledTask -Times 1 -ParameterFilter { $Name -eq 'Hyper-V Manager' }
+        Should -Invoke Register-HvmLogonTask -Times 0
+        Should -Invoke Get-HvmCurrentUserName -Times 0
+    }
+    It 'does not remove anything when turned on' {
+        Set-HvmStartupTask $true 'C:\App\src'
+        Should -Invoke Unregister-HvmScheduledTask -Times 0
+    }
+    It 'lets a failure to make the task through' {
+        Mock Register-HvmLogonTask { throw 'Access is denied' }
+        { Set-HvmStartupTask $true 'C:\App\src' } | Should -Throw 'Access is denied'
+    }
+    It 'lets a failure to remove the task through' {
+        Mock Unregister-HvmScheduledTask { throw 'busy' }
+        { Set-HvmStartupTask $false } | Should -Throw 'busy'
+    }
+    It 'property: on always registers exactly once, off always unregisters exactly once' {
+        $rng = New-Object System.Random 99
+        for ($i = 0; $i -lt 100; $i++) {
+            $on = $rng.Next(2) -eq 1
+            $user = if ($rng.Next(2) -eq 1) { "PC\u$i" } else { '' }
+            Set-HvmStartupTask $on "C:\A$i\src" '' $user
+        }
+        # the same seed again, to count what was expected
+        $rng = New-Object System.Random 99; $ons = 0; $currentUser = 0
+        for ($i = 0; $i -lt 100; $i++) { $on = $rng.Next(2) -eq 1; $named = $rng.Next(2) -eq 1; if ($on) { $ons++; if (-not $named) { $currentUser++ } } }
+        Should -Invoke Register-HvmLogonTask -Times $ons -Exactly
+        Should -Invoke Unregister-HvmScheduledTask -Times (100 - $ons) -Exactly
+        Should -Invoke Get-HvmCurrentUserName -Times $currentUser -Exactly
+    }
+}
+
+Describe 'Get-HvmScheduledTask' {
+    It 'returns the task with that name' {
+        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName } }
+        (Get-HvmScheduledTask 'Hyper-V Manager').TaskName | Should -Be 'Hyper-V Manager'
+    }
+    It 'returns nothing when there is no such task' {
+        Mock Get-ScheduledTask { }
+        Get-HvmScheduledTask 'missing' | Should -BeNullOrEmpty
+    }
+    It 'asks quietly, so a missing task is not an error' {
+        Mock Get-ScheduledTask { Write-Error 'No MSFT_ScheduledTask objects found' }
+        $ErrorActionPreference = 'Stop'; { Get-HvmScheduledTask 'x' } | Should -Not -Throw
+        Should -Invoke Get-ScheduledTask -Times 1 -ParameterFilter { $TaskName -eq 'x' }
+    }
+}
+
+Describe 'Get-HvmCurrentUserName' {
+    It 'is the account of this process' {
+        Get-HvmCurrentUserName | Should -Be ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+    }
+    It 'names the computer or domain and the user' {
+        Get-HvmCurrentUserName | Should -Match '^[^\\]+\\[^\\]+$'
+    }
+}
+
+Describe 'Register-HvmLogonTask' {
+    BeforeEach {
+        Mock New-ScheduledTaskAction { 'ACTION' }
+        Mock New-ScheduledTaskTrigger { 'TRIGGER' }
+        Mock New-ScheduledTaskPrincipal { 'PRINCIPAL' }
+        Mock New-ScheduledTaskSettingsSet { 'SETTINGS' }
+        Mock Register-ScheduledTask -RemoveParameterType Action, Trigger, Principal, Settings { 'TASK' }
+        $script:cmd = [pscustomobject]@{ Execute = 'powershell.exe'; Arguments = '-File "C:\A b\x.ps1"'; WorkingDirectory = 'C:\A b' }
+    }
+    It 'runs the command with its arguments in its folder' {
+        Register-HvmLogonTask 'T' $script:cmd 'PC\me'
+        Should -Invoke New-ScheduledTaskAction -Times 1 -ParameterFilter { $Execute -eq 'powershell.exe' -and $Argument -eq '-File "C:\A b\x.ps1"' -and $WorkingDirectory -eq 'C:\A b' }
+    }
+    It 'passes no arguments when the command has none' {
+        $script:cmd.Arguments = ''
+        Register-HvmLogonTask 'T' $script:cmd 'PC\me'
+        Should -Invoke New-ScheduledTaskAction -Times 1 -ParameterFilter { -not $PSBoundParameters.ContainsKey('Argument') }
+    }
+    It 'starts when that user signs in' {
+        Register-HvmLogonTask 'T' $script:cmd 'PC\me'
+        Should -Invoke New-ScheduledTaskTrigger -Times 1 -ParameterFilter { $AtLogOn -and $User -eq 'PC\me' }
+    }
+    It 'runs as that user with administrator rights' {
+        Register-HvmLogonTask 'T' $script:cmd 'PC\me'
+        Should -Invoke New-ScheduledTaskPrincipal -Times 1 -ParameterFilter { $UserId -eq 'PC\me' -and $LogonType -eq 'Interactive' -and $RunLevel -eq 'Highest' }
+    }
+    It 'is never stopped for running long or for running on battery' {
+        Register-HvmLogonTask 'T' $script:cmd 'PC\me'
+        Should -Invoke New-ScheduledTaskSettingsSet -Times 1 -ParameterFilter { $AllowStartIfOnBatteries -and $DontStopIfGoingOnBatteries -and $ExecutionTimeLimit -eq [TimeSpan]::Zero -and $MultipleInstances -eq 'IgnoreNew' }
+    }
+    It 'registers the parts under the name, replacing an older task, and returns nothing' {
+        $out = Register-HvmLogonTask 'Hyper-V Manager' $script:cmd 'PC\me'
+        $out | Should -BeNullOrEmpty
+        Should -Invoke Register-ScheduledTask -Times 1 -ParameterFilter {
+            $TaskName -eq 'Hyper-V Manager' -and $Action -eq 'ACTION' -and $Trigger -eq 'TRIGGER' -and $Principal -eq 'PRINCIPAL' -and $Settings -eq 'SETTINGS' -and $Force -and $Description
+        }
+    }
+    It 'lets a failure to register through' {
+        Mock Register-ScheduledTask -RemoveParameterType Action, Trigger, Principal, Settings { throw 'Access is denied' }
+        { Register-HvmLogonTask 'T' $script:cmd 'PC\me' } | Should -Throw 'Access is denied'
+    }
+}
+
+Describe 'Unregister-HvmScheduledTask' {
+    BeforeEach { Mock Unregister-ScheduledTask {} }
+    It 'removes the task when it exists' {
+        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'T' } }
+        Unregister-HvmScheduledTask 'T'
+        Should -Invoke Unregister-ScheduledTask -Times 1 -ParameterFilter { $TaskName -eq 'T' }
+    }
+    It 'does nothing when the task is not there' {
+        Mock Get-ScheduledTask { }
+        Unregister-HvmScheduledTask 'T'
+        Should -Invoke Unregister-ScheduledTask -Times 0
+    }
+    It 'looks the task up quietly by its name' {
+        Mock Get-ScheduledTask { Write-Error 'No MSFT_ScheduledTask objects found' }
+        $ErrorActionPreference = 'Stop'; { Unregister-HvmScheduledTask 'Hyper-V Manager' } | Should -Not -Throw
+        Should -Invoke Get-ScheduledTask -Times 1 -ParameterFilter { $TaskName -eq 'Hyper-V Manager' }
+    }
+    It 'lets a failure to remove through' {
+        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'T' } }
+        Mock Unregister-ScheduledTask { throw 'busy' }
+        { Unregister-HvmScheduledTask 'T' } | Should -Throw 'busy'
     }
 }
