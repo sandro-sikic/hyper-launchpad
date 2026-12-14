@@ -2,6 +2,26 @@
 
 A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines and saved remote connections.
 
+## Install
+
+Replace `<owner>` with the GitHub account that hosts this repository. Paste a command into PowerShell. Both apps ask for
+administrator rights themselves.
+
+**Hyper-V Manager (on the host).** This needs [Git](https://git-scm.com/download/win). It clones the repository to
+`%USERPROFILE%\hyperv-manager` and starts the app. Run it again to update and start it.
+
+```powershell
+$d = "$env:USERPROFILE\hyperv-manager"; if (Test-Path "$d\.git") { git -C $d pull --ff-only } else { git clone https://github.com/<owner>/hyperv-manager.git $d }; & "$d\Hyper-V Manager.bat"
+```
+
+**Hyper-V Manager Helper (inside a VM).** This needs no Git. It downloads the repository as a zip to
+`%USERPROFILE%\hyperv-manager-main` and starts only the guest window, the [Hyper-V Manager Helper](#hyper-v-manager-helper-window).
+Run it again to update and start it.
+
+```powershell
+$ProgressPreference = 'SilentlyContinue'; $z = "$env:TEMP\hyperv-manager.zip"; Invoke-WebRequest https://github.com/<owner>/hyperv-manager/archive/refs/heads/main.zip -OutFile $z -UseBasicParsing; Expand-Archive $z $env:USERPROFILE -Force; Remove-Item $z; & "$env:USERPROFILE\hyperv-manager-main\src\guest\Hyper-V Manager Helper.bat"
+```
+
 - **Hyper-V VMs:** a live screen preview per VM, and Start / Connect, SSH, Stop and Edit.
   Start runs the VM's pre-launch script, prepares GPU pass-through (GPU partition adapter, a copy of the host GPU
   driver, Remote Desktop tweaks) while the VM is off, boots it, then attaches with Remote Desktop, SSH or the Hyper-V
@@ -99,7 +119,7 @@ The first credential signs in to the VM, and the second is the account to sign i
 
 ### Hyper-V Manager Helper (window)
 
-`src\guest\Hyper-V Manager Helper.bat` opens a small window that does the same with buttons. Copy the `src\guest` folder into the VM
+`src\guest\Hyper-V Manager Helper.bat` opens a small window that does the same with buttons. Install it with the [guest command](#install), or copy the `src\guest` folder into the VM
 and run the .bat file there. It asks for administrator rights itself.
 
 - **Parsec > Download Parsec:** downloads the installer from `builds.parsec.app` and runs it, but only when it is validly
