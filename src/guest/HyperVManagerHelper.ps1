@@ -4,9 +4,9 @@
     Hyper-V Manager Helper: a small window, run INSIDE a VM, to set it up for Parsec.
 
 .DESCRIPTION
+    - Parsec: downloads the installer from parsec.app and runs it (only when it is signed by Parsec).
     - Parsec VDD: downloads the latest release from GitHub (https://github.com/nomi-san/parsec-vdd) and installs the
       app to Program Files\ParsecVDisplay and the virtual display driver.
-    - Parsec: downloads the installer from parsec.app and runs it (only when it is signed by Parsec).
     - Headless mode switch: on = password sign-in allowed, auto sign-in, and the task that keeps the Parsec VDD app
       running (see Enable-ParsecHeadless.ps1, which does the work); off = undo that.
 
@@ -142,12 +142,12 @@ function New-ActionButton([string]$Text, $Card) {
 }
 
 [void](New-Label 'Hyper-V Manager Helper' 16 14 300 30 $fontTitle $T.Text $form)
-[void](New-Label 'Virtual displays and Parsec for this VM' 17 44 400 20 $font $T.Muted $form)
+[void](New-Label 'Parsec and virtual displays for this VM' 17 44 400 20 $font $T.Muted $form)
 
-$vddCard = New-Card 76 'Parsec VDD'
-$vddButton = New-ActionButton 'Download latest' $vddCard
-$parsecCard = New-Card 164 'Parsec'
+$parsecCard = New-Card 76 'Parsec'
 $parsecButton = New-ActionButton 'Download Parsec' $parsecCard
+$vddCard = New-Card 164 'Parsec VDD'
+$vddButton = New-ActionButton 'Download latest' $vddCard
 $headlessCard = New-Card 252 'Headless mode'
 $switch = New-Object PhSwitch
 $switch.SetBounds(368, 27, 46, 24)
