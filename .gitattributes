@@ -1,3 +1,5 @@
 *.exe binary
 # the hook runs in sh, which cannot read Windows line endings
 .githooks/* text eol=lf
+# cmd needs Windows line endings, also in a zip downloaded from GitHub
+*.bat text eol=crlf
