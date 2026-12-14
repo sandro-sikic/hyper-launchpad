@@ -211,6 +211,105 @@ Describe 'Test-PhDriverInstalled' {
     }
 }
 
+Describe 'Get-PhHyperVVideo' {
+    BeforeAll {
+        function New-Dev([string]$Name, $Ids, [int]$Code = 0) { [pscustomobject]@{ FriendlyName = $Name; HardwareID = $Ids; ConfigManagerErrorCode = $Code; InstanceId = "ID\$Name" } }
+    }
+    It 'finds the adapter by its Hyper-V synthetic video hardware id' {
+        Mock Get-PnpDevice { New-Dev 'Renamed' @('VMBUS\{da0a7802-e377-4aac-8e77-0558eb1073f8}', 'x') }
+        (Get-PhHyperVVideo).FriendlyName | Should -Be 'Renamed'
+    }
+    It 'finds the adapter by its name' {
+        Mock Get-PnpDevice { New-Dev 'Microsoft Hyper-V Video' $null }
+        (Get-PhHyperVVideo).FriendlyName | Should -Be 'Microsoft Hyper-V Video'
+    }
+    It 'picks it out among other display adapters' {
+        Mock Get-PnpDevice { New-Dev 'Intel(R) UHD Graphics 630' @('PCI\VEN_8086'); New-Dev 'Parsec Virtual Display Adapter' @('Root\Parsec\VDA'); New-Dev 'Microsoft Hyper-V Video' @('VMBUS\{DA0A7802-E377-4AAC-8E77-0558EB1073F8}') }
+        (Get-PhHyperVVideo).FriendlyName | Should -Be 'Microsoft Hyper-V Video'
+    }
+    It 'returns nothing on a computer without it' {
+        Mock Get-PnpDevice { New-Dev 'Intel(R) UHD Graphics 630' @('PCI\VEN_8086'); New-Dev 'Hyper-V Video lookalike' @('VMBUS\{00000000-0000-0000-0000-000000000000}') }
+        Get-PhHyperVVideo | Should -BeNullOrEmpty
+    }
+    It 'returns nothing when there is no display device' {
+        Mock Get-PnpDevice { }
+        Get-PhHyperVVideo | Should -BeNullOrEmpty
+    }
+    It 'asks only for present display devices' {
+        Mock Get-PnpDevice { }
+        Get-PhHyperVVideo | Out-Null
+        Should -Invoke Get-PnpDevice -ParameterFilter { $Class -eq 'Display' -and $PresentOnly }
+    }
+    It 'returns a single device when several match' {
+        Mock Get-PnpDevice { New-Dev 'Microsoft Hyper-V Video' $null; New-Dev 'Microsoft Hyper-V Video' $null }
+        @(Get-PhHyperVVideo).Count | Should -Be 1
+    }
+}
+
+Describe 'Get-PhHyperVVideoState' {
+    It 'is On for a working adapter' { Get-PhHyperVVideoState ([pscustomobject]@{ ConfigManagerErrorCode = 0 }) | Should -Be 'On' }
+    It 'is Off for an adapter turned off in Device Manager (code 22)' { Get-PhHyperVVideoState ([pscustomobject]@{ ConfigManagerErrorCode = 22 }) | Should -Be 'Off' }
+    It 'reads the code by its name too' { Get-PhHyperVVideoState ([pscustomobject]@{ ConfigManagerErrorCode = 'CM_PROB_DISABLED' }) | Should -Be 'Off' }
+    It 'is On for an adapter with another problem (it is not turned off)' { Get-PhHyperVVideoState ([pscustomobject]@{ ConfigManagerErrorCode = 43 }) | Should -Be 'On' }
+    It 'is nothing without an adapter' {
+        Get-PhHyperVVideoState $null | Should -BeNullOrEmpty
+        Get-PhHyperVVideoState '' | Should -BeNullOrEmpty
+    }
+    It 'property: Off exactly for code 22, On for every other code' {
+        $rng = New-Object Random 22
+        for ($i = 0; $i -lt 200; $i++) {
+            $code = if ($i % 4 -eq 0) { 22 } else { $rng.Next(0, 60) }
+            Get-PhHyperVVideoState ([pscustomobject]@{ ConfigManagerErrorCode = $code }) | Should -Be $(if ($code -eq 22) { 'Off' } else { 'On' })
+        }
+    }
+}
+
+Describe 'Set-PhHyperVVideo' {
+    BeforeEach {
+        Mock Enable-PnpDevice { }
+        Mock Disable-PnpDevice { }
+    }
+    It 'turns a working adapter off' {
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 0 } }
+        Set-PhHyperVVideo $false | Should -Be 'Off'
+        Should -Invoke Disable-PnpDevice -Times 1 -ParameterFilter { $InstanceId -eq 'VMBUS\X' -and -not $Confirm }
+        Should -Invoke Enable-PnpDevice -Times 0
+    }
+    It 'turns an adapter that is off back on' {
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 22 } }
+        Set-PhHyperVVideo $true | Should -Be 'On'
+        Should -Invoke Enable-PnpDevice -Times 1 -ParameterFilter { $InstanceId -eq 'VMBUS\X' -and -not $Confirm }
+        Should -Invoke Disable-PnpDevice -Times 0
+    }
+    It 'leaves an adapter that is already as wanted' {
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 22 } }
+        Set-PhHyperVVideo $false | Should -Be 'Off'
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 0 } }
+        Set-PhHyperVVideo $true | Should -Be 'On'
+        Should -Invoke Enable-PnpDevice -Times 0
+        Should -Invoke Disable-PnpDevice -Times 0
+    }
+    It 'does nothing and returns nothing without the adapter' {
+        Mock Get-PhHyperVVideo { }
+        Set-PhHyperVVideo $false | Should -BeNullOrEmpty
+        Set-PhHyperVVideo $true | Should -BeNullOrEmpty
+        Should -Invoke Disable-PnpDevice -Times 0
+    }
+    It 'fails when Windows refuses to change it' {
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = 0 } }
+        Mock Disable-PnpDevice { throw 'Access is denied' }
+        { Set-PhHyperVVideo $false } | Should -Throw '*denied*'
+    }
+    It 'property: always ends in the state asked for' {
+        $rng = New-Object Random 9
+        for ($i = 0; $i -lt 100; $i++) {
+            $script:code = if ($rng.Next(2)) { 22 } else { 0 }; $want = [bool]$rng.Next(2)
+            Mock Get-PhHyperVVideo { [pscustomobject]@{ InstanceId = 'VMBUS\X'; ConfigManagerErrorCode = $script:code } }
+            Set-PhHyperVVideo $want | Should -Be $(if ($want) { 'On' } else { 'Off' })
+        }
+    }
+}
+
 Describe 'Install-PhParsecVdd' {
     BeforeEach {
         $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
@@ -590,8 +689,48 @@ Describe 'Invoke-PhMain' {
         Mock Register-PhParsecTask { }
         Mock Unregister-PhParsecTask { $true }
         Mock Start-ScheduledTask { }
+        Mock Set-PhHyperVVideo { if ($Enabled) { 'On' } else { 'Off' } }
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 0 } }
         Set-Content (Join-Path $TestDrive 'ParsecVDisplay.exe') 'app'
         $n = New-FakeNative
+    }
+    It 'turns the Hyper-V Video adapter off, after the task is there' {
+        $script:order = @()
+        Mock Register-PhParsecTask { $script:order += 'task' }
+        Mock Set-PhHyperVVideo { $script:order += 'video'; 'Off' }
+        Invoke-PhMain -Credential (New-Cred 'me') -Native $n
+        $script:order | Should -Be @('task', 'video')
+        Should -Invoke Set-PhHyperVVideo -Times 1 -ParameterFilter { -not $Enabled }
+        Should -Invoke Write-Host -ParameterFilter { "$Object" -like 'Turned off the Hyper-V Video adapter*Remote Desktop*' }
+    }
+    It 'says nothing about the adapter on a computer without it' {
+        Mock Set-PhHyperVVideo { $null }
+        Invoke-PhMain -Credential (New-Cred 'me') -Native $n
+        Should -Invoke Write-Host -Times 0 -ParameterFilter { "$Object" -like '*Hyper-V Video*' }
+    }
+    It 'keeps the adapter with -KeepHyperVVideo, and warns that no display is added' {
+        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -KeepHyperVVideo
+        Should -Invoke Set-PhHyperVVideo -Times 0
+        Should -Invoke Write-Warning -ParameterFilter { $Message -like '*stays on*no virtual display*' }
+    }
+    It 'does not warn with -KeepHyperVVideo when the adapter is already off' {
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 22 } }
+        Invoke-PhMain -Credential (New-Cred 'me') -Native $n -KeepHyperVVideo
+        Should -Invoke Write-Warning -Times 0
+    }
+    It 'leaves the adapter alone when the password is wrong' {
+        { Invoke-PhMain -Credential (New-Cred 'me') -Native (New-FakeNative $false) } | Should -Throw
+        Should -Invoke Set-PhHyperVVideo -Times 0
+    }
+    It 'turns the adapter back on with -Remove' {
+        Invoke-PhMain -Remove -Native $n
+        Should -Invoke Set-PhHyperVVideo -Times 1 -ParameterFilter { $Enabled }
+        Should -Invoke Write-Host -ParameterFilter { "$Object" -eq 'The Hyper-V Video adapter is on again.' }
+    }
+    It '-Remove says nothing about the adapter without one' {
+        Mock Set-PhHyperVVideo { $null }
+        Invoke-PhMain -Remove -Native $n
+        Should -Invoke Write-Host -Times 0 -ParameterFilter { "$Object" -like '*Hyper-V Video*' }
     }
     It 'refuses to run without administrator rights' {
         Mock Test-PhAdmin { $false }

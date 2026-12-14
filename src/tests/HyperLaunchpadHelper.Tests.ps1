@@ -301,6 +301,14 @@ Describe 'Get-PhStatus' {
         Mock Test-PhDriverInstalled { $true }
         Mock Get-PhParsecClientPath { 'C:\Program Files\Parsec\parsecd.exe' }
         Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName } }
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 22 } }
+    }
+    It 'reports the state of the Hyper-V Video adapter' {
+        (Get-PhStatus).HyperVVideo | Should -Be 'Off'
+        Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 0 } }
+        (Get-PhStatus).HyperVVideo | Should -Be 'On'
+        Mock Get-PhHyperVVideo { }
+        (Get-PhStatus).HyperVVideo | Should -BeNullOrEmpty
     }
     It 'is headless when the task is there and auto sign-in is on' {
         New-ItemProperty $script:PhWinlogonKey -Name AutoAdminLogon -Value '1' | Out-Null
@@ -365,6 +373,12 @@ Describe 'Format-PhStatus' {
     It 'says what is missing when headless mode is only partly there' {
         (Format-PhStatus (New-Status @{ Task = $false; Headless = $false })).Headless | Should -BeLike 'Off (auto sign-in is on, but the task is missing)'
         (Format-PhStatus (New-Status @{ AutoSignIn = $false; Headless = $false })).Headless | Should -BeLike 'Off (the task is there, but auto sign-in is off)'
+    }
+    It 'describes the Hyper-V Video adapter' {
+        (Format-PhStatus (New-Status @{ HyperVVideo = 'Off' })).Display | Should -Be 'Hyper-V Video off'
+        (Format-PhStatus (New-Status @{ HyperVVideo = 'On' })).Display | Should -Be 'Hyper-V Video on'
+        (Format-PhStatus (New-Status @{ HyperVVideo = $null })).Display | Should -Be 'No Hyper-V Video'
+        (Format-PhStatus (New-Status)).Display | Should -Be 'No Hyper-V Video'
     }
     It 'names no user when it is not known' { (Format-PhStatus (New-Status @{ User = $null })).Headless | Should -Be 'On: signs in the saved user and keeps the app running' }
     It 'starts with On only when headless mode is on (the window sets the switch from it)' {

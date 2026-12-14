@@ -17,9 +17,14 @@
     4. Registers a Task Scheduler task that starts the app in the tray when that user signs in, and starts it again
        within a minute whenever it is not running. The app's "Fallback display" and "Keep screen on" options are
        turned on for that user.
+    5. Turns off the Microsoft Hyper-V Video display adapter inside Windows. The app's "Fallback display" only adds a
+       virtual display when Windows has no monitor at all, and the Hyper-V monitor always counts as one. With it off,
+       the Parsec virtual display is the only monitor, from sign-in on, so Parsec finds it ready. Remote Desktop and
+       Hyper-V Enhanced Session do not use this adapter and keep working; only the basic Hyper-V console (VMConnect
+       without Enhanced Session) stays black once Windows has started. Keep it with -KeepHyperVVideo.
 
-    Undo it with -Remove (turns auto sign-in off, deletes the task and allows Windows Hello-only sign-in again; the app
-    and the driver stay installed).
+    Undo it with -Remove (turns auto sign-in off, deletes the task, allows Windows Hello-only sign-in again and turns
+    the Hyper-V Video adapter back on; the app and the driver stay installed).
 
     From the host you can also run it through PowerShell Direct, without opening the VM:
         Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1 `
@@ -44,6 +49,9 @@
 
 .PARAMETER SkipCredentialCheck
     Do not check the password with Windows before saving it (for an account Windows cannot check offline).
+
+.PARAMETER KeepHyperVVideo
+    Leave the Hyper-V Video adapter on (step 5 is skipped). The app then adds no virtual display by itself.
 #>
 [CmdletBinding()]
 param(
@@ -52,8 +60,11 @@ param(
     [string]$TaskName,
     [switch]$Remove,
     [switch]$SkipInstall,
-    [switch]$SkipCredentialCheck
+    [switch]$SkipCredentialCheck,
+    [switch]$KeepHyperVVideo
 )
+
+$script:PhHyperVVideoId = 'VMBUS\{DA0A7802-E377-4AAC-8E77-0558EB1073F8}'     # the hardware id of Hyper-V synthetic video
 
 $script:PhWinlogonKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $script:PhPasswordLessKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device'
@@ -196,6 +207,35 @@ function Test-PhDriverInstalled {
     $found = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
         @($_.HardwareID) -contains $hwid -or "$($_.FriendlyName)" -like 'Parsec Virtual Display*' })
     $found.Count -gt 0
+}
+
+# The Microsoft Hyper-V Video adapter of this VM (present, on or off), or $null when there is none (not a Hyper-V VM).
+function Get-PhHyperVVideo {
+    $id = $script:PhHyperVVideoId
+    @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+        @(@($_.HardwareID) | Where-Object { "$_" -like "$id*" }).Count -gt 0 -or "$($_.FriendlyName)" -eq 'Microsoft Hyper-V Video' })[0]
+}
+
+# 'On', 'Off' (turned off in Device Manager, problem code 22) or $null without the adapter.
+function Get-PhHyperVVideoState($Device) {
+    if (-not $Device) { return $null }
+    if ("$($Device.ConfigManagerErrorCode)" -in @('22', 'CM_PROB_DISABLED')) { 'Off' } else { 'On' }
+}
+
+# Turns the Hyper-V Video adapter on or off. Returns its state afterwards ($null when the VM has none).
+function Set-PhHyperVVideo([bool]$Enabled) {
+    $device = Get-PhHyperVVideo
+    $state = Get-PhHyperVVideoState $device
+    if (-not $state) { return $null }
+    if ($Enabled -and $state -eq 'Off') {
+        Enable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop
+        return 'On'
+    }
+    if (-not $Enabled -and $state -eq 'On') {
+        Disable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop
+        return 'Off'
+    }
+    $state
 }
 
 # "0.45.1", "v0.46" or "1" -> a [version]; $null when it is not a version.
@@ -350,6 +390,7 @@ function Get-PhStatus([string]$InstallDir, [string]$TaskName) {
         AutoSignIn = $auto
         User       = if ($auto -and $wl.DefaultUserName) { "$($wl.DefaultDomainName)\$($wl.DefaultUserName)".TrimStart('\') } else { $null }
         Headless   = $task -and $auto
+        HyperVVideo = Get-PhHyperVVideoState (Get-PhHyperVVideo)
     }
 }
 
@@ -363,7 +404,12 @@ function Format-PhStatus($Status) {
         elseif ($Status.AutoSignIn) { 'Off (auto sign-in is on, but the task is missing)' }
         elseif ($Status.Task) { 'Off (the task is there, but auto sign-in is off)' }
         else { 'Off' }
-    [pscustomobject]@{ Vdd = $vdd; Parsec = $parsec; Headless = $headless }
+    $display = switch ("$($Status.HyperVVideo)") {
+        'On' { 'Hyper-V Video on' }
+        'Off' { 'Hyper-V Video off' }
+        default { 'No Hyper-V Video' }
+    }
+    [pscustomobject]@{ Vdd = $vdd; Parsec = $parsec; Headless = $headless; Display = $display }
 }
 # 0 lets a password sign in (and auto sign-in) work; 2 is the Windows default with "only allow Windows Hello sign-in".
 function Set-PhPasswordLess([ValidateSet(0, 2)][int]$Value) {
@@ -466,6 +512,7 @@ function Invoke-PhMain {
         [switch]$Remove,
         [switch]$SkipInstall,
         [switch]$SkipCredentialCheck,
+        [switch]$KeepHyperVVideo,
         $Native
     )
     $ErrorActionPreference = 'Stop'
@@ -478,6 +525,7 @@ function Invoke-PhMain {
         Disable-PhAutoSignIn $Native
         Set-PhPasswordLess 2
         Write-Host 'Auto sign-in is off and Windows Hello-only sign-in is allowed again. The app and the driver are still installed.'
+        if ((Set-PhHyperVVideo $true) -eq 'On') { Write-Host 'The Hyper-V Video adapter is on again.' }
         return
     }
 
@@ -506,6 +554,12 @@ function Invoke-PhMain {
     Register-PhParsecTask $TaskName $exe $resolved.Name
     Write-Host "Registered the task '$TaskName': it starts the app at sign-in and restarts it within a minute."
     try { Start-ScheduledTask -TaskName $TaskName } catch { Write-Warning "The task was not started now ($($_.Exception.Message)); it starts at the next sign-in." }
+
+    if ($KeepHyperVVideo) {
+        if ((Get-PhHyperVVideoState (Get-PhHyperVVideo)) -eq 'On') { Write-Warning 'The Hyper-V Video adapter stays on, so the app adds no virtual display by itself.' }
+    } elseif ((Set-PhHyperVVideo $false) -eq 'Off') {
+        Write-Host 'Turned off the Hyper-V Video adapter: the Parsec virtual display is the only monitor now. Remote Desktop and Enhanced Session still work; the basic Hyper-V console stays black.'
+    }
 }
 
 if ($MyInvocation.InvocationName -ne '.') { Invoke-PhMain @PSBoundParameters }
