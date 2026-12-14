@@ -1,25 +1,24 @@
-# Hyper-V Manager
+# Hyper Launchpad
 
 A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines and saved remote connections.
 
 ## Install
 
-Replace `<owner>` with the GitHub account that hosts this repository. Paste a command into PowerShell. Both apps ask for
-administrator rights themselves.
+Paste a command into PowerShell. Both apps ask for administrator rights themselves.
 
-**Hyper-V Manager (on the host).** This needs [Git](https://git-scm.com/download/win). It clones the repository to
-`%USERPROFILE%\hyperv-manager` and starts the app. Run it again to update and start it.
+**Hyper Launchpad (on the host).** This needs [Git](https://git-scm.com/download/win). It clones the repository to
+`%USERPROFILE%\hyper-launchpad` and starts the app. Run it again to update and start it.
 
 ```powershell
-$d = "$env:USERPROFILE\hyperv-manager"; if (Test-Path "$d\.git") { git -C $d pull --ff-only } else { git clone https://github.com/<owner>/hyperv-manager.git $d }; & "$d\Hyper-V Manager.bat"
+$d = "$env:USERPROFILE\hyper-launchpad"; if (Test-Path "$d\.git") { git -C $d pull --ff-only } else { git clone https://github.com/sandro-sikic/hyper-launchpad.git $d }; & "$d\Hyper Launchpad.bat"
 ```
 
-**Hyper-V Manager Helper (inside a VM).** This needs no Git. It downloads the repository as a zip to
-`%USERPROFILE%\hyperv-manager-main` and starts only the guest window, the [Hyper-V Manager Helper](#hyper-v-manager-helper-window).
+**Hyper Launchpad Helper (inside a VM).** This needs no Git. It downloads the repository as a zip to
+`%USERPROFILE%\hyper-launchpad-main` and starts only the guest window, the [Hyper Launchpad Helper](#hyper-launchpad-helper-window).
 Run it again to update and start it.
 
 ```powershell
-$ProgressPreference = 'SilentlyContinue'; $z = "$env:TEMP\hyperv-manager.zip"; Invoke-WebRequest https://github.com/<owner>/hyperv-manager/archive/refs/heads/main.zip -OutFile $z -UseBasicParsing; Expand-Archive $z $env:USERPROFILE -Force; Remove-Item $z; & "$env:USERPROFILE\hyperv-manager-main\src\guest\Hyper-V Manager Helper.bat"
+$ProgressPreference = 'SilentlyContinue'; $z = "$env:TEMP\hyper-launchpad.zip"; Invoke-WebRequest https://github.com/sandro-sikic/hyper-launchpad/archive/refs/heads/main.zip -OutFile $z -UseBasicParsing; Expand-Archive $z $env:USERPROFILE -Force; Remove-Item $z; & "$env:USERPROFILE\hyper-launchpad-main\src\guest\Hyper Launchpad Helper.bat"
 ```
 
 - **Hyper-V VMs:** a live screen preview per VM, and Start / Connect, SSH, Stop and Edit.
@@ -42,7 +41,7 @@ $ProgressPreference = 'SilentlyContinue'; $z = "$env:TEMP\hyperv-manager.zip"; I
   [Parsec](https://parsec.app) (`parsecd.exe`, from `Program Files\Parsec`, `%APPDATA%\Parsec` or `PATH`) connected to
   that host. Without a peer ID there is no Parsec button.
 - **System tray:** closing the window only hides it; right-click the tray icon and choose Quit to exit.
-- **Run at startup:** *Settings > Startup* makes a Task Scheduler task, `Hyper-V Manager`, that starts the app with
+- **Run at startup:** *Settings > Startup* makes a Task Scheduler task, `Hyper Launchpad`, that starts the app with
   administrator rights (and so without a UAC prompt) when you sign in. Turning it off deletes the task. It starts the
   copy whose Settings turned it on; install the app protected first (see Security), since the task gives
   administrator rights to whatever is in that copy's folder.
@@ -55,16 +54,16 @@ $ProgressPreference = 'SilentlyContinue'; $z = "$env:TEMP\hyperv-manager.zip"; I
 
 ## Running it
 
-Double-click `Hyper-V Manager.exe` (or `Hyper-V Manager.bat`, which does the same). Starting it again brings the running
+Double-click `Hyper Launchpad.exe` (or `Hyper Launchpad.bat`, which does the same). Starting it again brings the running
 window to the front.
 
-To make a shortcut with the app icon (Desktop, taskbar, Start), make it from `Hyper-V Manager.exe`: a shortcut to the
-`.bat` always shows the generic batch-file icon. The `.exe` is only a launcher; it starts `src\HyperVManager.ps1` and
+To make a shortcut with the app icon (Desktop, taskbar, Start), make it from `Hyper Launchpad.exe`: a shortcut to the
+`.bat` always shows the generic batch-file icon. The `.exe` is only a launcher; it starts `src\HyperLaunchpad.ps1` and
 must stay next to the `src` folder. Rebuild it after changing the icon with `src\tools\Build-Launcher.ps1`.
 
 ## Settings and data
 
-Everything is in one file, `config.json`, in the repository root next to `Hyper-V Manager.bat` (created on first run). It is written by the window;
+Everything is in one file, `config.json`, in the repository root next to `Hyper Launchpad.bat` (created on first run). It is written by the window;
 you can also edit it by hand while the app is closed.
 
 | Section       | What it holds |
@@ -75,7 +74,7 @@ you can also edit it by hand while the app is closed.
 | `Connections` | the saved custom connections |
 | `GpuCache`    | the host GPU driver file scan, refreshed when the driver changes |
 
-Problems that the window cannot show right away are logged to `%TEMP%\hvm-ui-error.log`.
+Problems that the window cannot show right away are logged to `%TEMP%\hyper-launchpad-error.log`.
 
 ## Security
 
@@ -83,9 +82,9 @@ The app runs as administrator, and so does everything it loads: its scripts, `co
 named in it. In a folder your normal account can write to, any program running as you could change those files and
 have its code run as administrator.
 
-- **Install it protected:** from an elevated PowerShell run `src\tools\Install-HyperVManager.ps1`. It copies the program to
-  `Program Files\HyperVManager` and keeps `config.json` in `%ProgramData%\HyperVManager`; both can only be changed by
-  administrators. `src\tools\Uninstall-HyperVManager.ps1` undoes it (`-RemoveSettings`, `-RemoveCertificate`).
+- **Install it protected:** from an elevated PowerShell run `src\tools\Install-HyperLaunchpad.ps1`. It copies the program to
+  `Program Files\HyperLaunchpad` and keeps `config.json` in `%ProgramData%\HyperLaunchpad`; both can only be changed by
+  administrators. `src\tools\Uninstall-HyperLaunchpad.ps1` undoes it (`-RemoveSettings`, `-RemoveCertificate`).
 - **Settings > Security** shows whether this copy is protected, and has *Only run protected pre-launch scripts*
   (refuses a script, or a script folder, that non-administrators can change).
 - **Remote Desktop signing** makes this PC trust a local certificate (`CN=GPU-P Launcher (local RDP signing)`) so
@@ -117,9 +116,9 @@ From the host it can also run through PowerShell Direct:
 `Invoke-Command -VMName <vm> -Credential (Get-Credential) -FilePath .\src\guest\Enable-ParsecHeadless.ps1 -ArgumentList (Get-Credential)`.
 The first credential signs in to the VM, and the second is the account to sign in automatically.
 
-### Hyper-V Manager Helper (window)
+### Hyper Launchpad Helper (window)
 
-`src\guest\Hyper-V Manager Helper.bat` opens a small window that does the same with buttons. Install it with the [guest command](#install), or copy the `src\guest` folder into the VM
+`src\guest\Hyper Launchpad Helper.bat` opens a small window that does the same with buttons. Install it with the [guest command](#install), or copy the `src\guest` folder into the VM
 and run the .bat file there. It asks for administrator rights itself.
 
 - **Parsec > Download and install:** downloads the installer from `builds.parsec.app` and runs it, but only when it is validly
@@ -147,23 +146,23 @@ Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser -SkipPublisherCheck
 pwsh -File src\tests\Run-Tests.ps1
 ```
 
-All tests must pass and coverage of `HyperVManager.Core.ps1`, `HyperVManager.Platform.ps1`,
-`HyperVManager.UiLogic.ps1` and `guest\Enable-ParsecHeadless.ps1` must be 100%. To enforce that when committing: `git config core.hooksPath .githooks`.
+All tests must pass and coverage of `HyperLaunchpad.Core.ps1`, `HyperLaunchpad.Platform.ps1`,
+`HyperLaunchpad.UiLogic.ps1` and `guest\Enable-ParsecHeadless.ps1` must be 100%. To enforce that when committing: `git config core.hooksPath .githooks`.
 
 ## Layout
 
-The repository root holds only `Hyper-V Manager.exe` and `.bat` (the launchers), this README, `config.json` (your settings,
+The repository root holds only `Hyper Launchpad.exe` and `.bat` (the launchers), this README, `config.json` (your settings,
 not committed), the git files (`.gitignore`, `.gitattributes`, `.githooks\`) and the `src` folder:
 
 | Path (in `src\`) | What it is |
 |------|------------|
-| `HyperVManager.ps1` | entry point: elevation, single instance, theme |
-| `HyperVManager.Core.ps1` | the logic without a window: config, GPU-P, VM start/stop, Remote Desktop, SSH, terminals |
-| `HyperVManager.Platform.ps1` | thin wrappers around Windows-only .NET calls (so the rest can be tested) |
-| `HyperVManager.UiLogic.ps1` | the window's logic without Windows Forms: model, buttons, validation |
+| `HyperLaunchpad.ps1` | entry point: elevation, single instance, theme |
+| `HyperLaunchpad.Core.ps1` | the logic without a window: config, GPU-P, VM start/stop, Remote Desktop, SSH, terminals |
+| `HyperLaunchpad.Platform.ps1` | thin wrappers around Windows-only .NET calls (so the rest can be tested) |
+| `HyperLaunchpad.UiLogic.ps1` | the window's logic without Windows Forms: model, buttons, validation |
 | `ui\Ui.Base.ps1`, `ui\Ui.MainWindow.ps1` | controls, background jobs, the window, Settings and the edit dialogs |
 | `assets\icon.ico` | the app icon (`tools\New-AppIcon.ps1` draws it) |
-| `launcher\Launcher.cs` | the source of `Hyper-V Manager.exe` (`tools\Build-Launcher.ps1` builds it) |
+| `launcher\Launcher.cs` | the source of `Hyper Launchpad.exe` (`tools\Build-Launcher.ps1` builds it) |
 | `tools\` | install, uninstall, icon and launcher scripts |
-| `guest\` | scripts to run inside a VM: `Enable-ParsecHeadless.ps1` and the Hyper-V Manager Helper window (`HyperVManagerHelper.ps1`, `Hyper-V Manager Helper.bat`) |
+| `guest\` | scripts to run inside a VM: `Enable-ParsecHeadless.ps1` and the Hyper Launchpad Helper window (`HyperLaunchpadHelper.ps1`, `Hyper Launchpad Helper.bat`) |
 | `tests\` | Pester tests |

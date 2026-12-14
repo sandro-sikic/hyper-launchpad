@@ -1,7 +1,7 @@
 BeforeAll {
-    . (Join-Path $PSScriptRoot '..' 'HyperVManager.Platform.ps1')
-    . (Join-Path $PSScriptRoot '..' 'HyperVManager.Core.ps1')
-    . (Join-Path $PSScriptRoot '..' 'HyperVManager.UiLogic.ps1')
+    . (Join-Path $PSScriptRoot '..' 'HyperLaunchpad.Platform.ps1')
+    . (Join-Path $PSScriptRoot '..' 'HyperLaunchpad.Core.ps1')
+    . (Join-Path $PSScriptRoot '..' 'HyperLaunchpad.UiLogic.ps1')
 
     function New-FakeJob([string[]]$Messages) {
         [pscustomobject]@{ ChildJobs = @([pscustomobject]@{ Information = @($Messages | ForEach-Object { [pscustomobject]@{ MessageData = $_ } }) }) }
@@ -70,7 +70,7 @@ Describe 'Write-UiLog' {
         $env:TEMP = $TestDrive
         Write-UiLog 'first'
         Write-UiLog 'second'
-        $lines = Get-Content (Join-Path $TestDrive 'hvm-ui-error.log')
+        $lines = Get-Content (Join-Path $TestDrive 'hyper-launchpad-error.log')
         $lines.Count | Should -Be 2
         $lines[0] | Should -BeLike '* first'
         $lines[1] | Should -BeLike '* second'

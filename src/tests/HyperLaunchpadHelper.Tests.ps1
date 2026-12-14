@@ -1,4 +1,4 @@
-# Tests for what the Hyper-V Manager Helper window uses from Enable-ParsecHeadless.ps1: the latest release, Parsec itself,
+# Tests for what the Hyper Launchpad Helper window uses from Enable-ParsecHeadless.ps1: the latest release, Parsec itself,
 # signatures, versions and the status.
 BeforeAll {
     . (Join-Path $PSScriptRoot '..' 'guest' 'Enable-ParsecHeadless.ps1')
@@ -377,8 +377,8 @@ Describe 'Format-PhStatus' {
     }
 }
 
-Describe 'the Hyper-V Manager Helper window' {
-    BeforeAll { $gui = Join-Path $PSScriptRoot '..' 'guest' 'HyperVManagerHelper.ps1' }
+Describe 'the Hyper Launchpad Helper window' {
+    BeforeAll { $gui = Join-Path $PSScriptRoot '..' 'guest' 'HyperLaunchpadHelper.ps1' }
     It 'is plain ASCII, so Windows PowerShell 5.1 reads it right without a BOM' {
         @([IO.File]::ReadAllBytes($gui) | Where-Object { $_ -gt 127 }).Count | Should -Be 0
     }

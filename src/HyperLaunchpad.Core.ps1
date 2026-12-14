@@ -1,4 +1,4 @@
-﻿# Core logic of the Hyper-V manager (no UI): before a VM boots it runs the pre-launch script, sets up GPU
+﻿# Core logic of the Hyper Launchpad (no UI): before a VM boots it runs the pre-launch script, sets up GPU
 # acceleration (GPU-P adapter + host driver copy) and Remote Desktop tweaks, then attaches with Remote Desktop.
 #
 # All settings live in ONE file, config.json in the folder above the src folder these scripts are in:
@@ -8,8 +8,8 @@
 #   GpuCache     the host GPU driver file scan, refreshed automatically when the driver changes
 #   Version      the file format version (HvmConfigVersion); older files are read as they are and stamped on the next save
 #
-# An installed copy (under Program Files, see tools\Install-HyperVManager.ps1) keeps its config.json in
-# %ProgramData%\HyperVManager instead, a folder that only administrators can change.
+# An installed copy (under Program Files, see tools\Install-HyperLaunchpad.ps1) keeps its config.json in
+# %ProgramData%\HyperLaunchpad instead, a folder that only administrators can change.
 
 $script:HvmConfigVersion = 1
 
@@ -36,7 +36,7 @@ function Get-HvmConfigPath([string]$Root = $PSScriptRoot) {
     $programFiles = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
     foreach ($base in $programFiles) {
         if ($Root -and ($Root.TrimEnd('\') + '\').StartsWith($base.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            return (Join-Path $env:ProgramData 'HyperVManager\config.json')
+            return (Join-Path $env:ProgramData 'HyperLaunchpad\config.json')
         }
     }
     Join-Path (Split-Path -Parent $Root) 'config.json'
@@ -110,7 +110,7 @@ function Read-HvmConfigFile([string]$Path, [switch]$Strict) {
 # Read-modify-write of config.json under a lock (the window and the Start job are separate processes), written
 # through a temp file so a crash cannot leave half a file. $Change gets the data and edits its sections.
 function Update-HvmConfigFile([string]$Path, [scriptblock]$Change) {
-    $mutex = New-Object System.Threading.Mutex($false, 'Global\HyperVManager-Config')
+    $mutex = New-Object System.Threading.Mutex($false, 'Global\HyperLaunchpad-Config')
     $held = $false
     try {
         try { $held = $mutex.WaitOne(10000) } catch [System.Threading.AbandonedMutexException] { $held = $true }
@@ -626,17 +626,17 @@ function Get-HvmInstallStatus([string]$Root = $PSScriptRoot, [string]$ConfigFile
 # ---------- run at startup ----------
 # "Run at startup" is a Task Scheduler task, not a value in config.json: it starts the app when the user signs in, with
 # administrator rights and so without a UAC prompt (a Startup folder shortcut or a Run registry value cannot do that).
-$script:HvmStartupTaskName = 'Hyper-V Manager'
+$script:HvmStartupTaskName = 'Hyper Launchpad'
 
 # What the startup task runs: the launcher exe next to the src folder, or Windows PowerShell with the script when the
 # exe is missing or a settings file other than the default one is used (the launcher cannot pass that on)
 function Get-HvmStartupCommand([string]$Root = $PSScriptRoot, [string]$ConfigFile = '') {
     $appDir = Split-Path -Parent $Root
-    $exe = Join-Path $appDir 'Hyper-V Manager.exe'
+    $exe = Join-Path $appDir 'Hyper Launchpad.exe'
     if (-not $ConfigFile -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
         return [pscustomobject]@{ Execute = $exe; Arguments = ''; WorkingDirectory = $appDir }
     }
-    $arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$(Join-Path $Root 'HyperVManager.ps1')`""
+    $arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$(Join-Path $Root 'HyperLaunchpad.ps1')`""
     if ($ConfigFile) { $arguments += " -ConfigFile `"$ConfigFile`"" }
     [pscustomobject]@{ Execute = 'powershell.exe'; Arguments = $arguments; WorkingDirectory = $appDir }
 }

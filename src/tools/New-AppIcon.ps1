@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Draws the Hyper-V Manager icon (three stacked windows in the theme's amber accent) and writes assets\icon.ico.
+    Draws the Hyper Launchpad icon (three stacked windows in the theme's amber accent) and writes assets\icon.ico.
 .DESCRIPTION
     Only needed to change the icon; the finished assets\icon.ico is committed. The .ico holds PNG images at
     16, 24, 32, 48, 64, 128 and 256 pixels.

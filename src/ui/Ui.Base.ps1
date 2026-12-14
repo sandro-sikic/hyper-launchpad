@@ -1,17 +1,17 @@
-﻿# Base of the Hyper-V Manager window: custom controls, data model, actions and the app loop (no layout in here).
+﻿# Base of the Hyper Launchpad window: custom controls, data model, actions and the app loop (no layout in here).
 #
 # Model:   Hyper-V group  = VMs from Get-VM        -> buttons: Start/Connect (key 'on'), SSH ('ssh'), Stop (key 'off'), Edit
 #          Custom group   = saved connections (RDP + SSH) -> buttons: Connect ('connect' = RDP), SSH ('ssh'), Edit (Edit has Delete)
 #          Create button  = key 'create' (opens the "new connection" dialog)
-# Saved connections and per-VM settings live in config.json (see HyperVManager.Core.ps1).
+# Saved connections and per-VM settings live in config.json (see HyperLaunchpad.Core.ps1).
 # Ui.MainWindow.ps1 defines `function Render($model)` and calls Start-UiApp.
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $script:UiRoot = Split-Path -Parent $PSScriptRoot
-. (Join-Path $script:UiRoot 'HyperVManager.Platform.ps1')
-. (Join-Path $script:UiRoot 'HyperVManager.Core.ps1')
-. (Join-Path $script:UiRoot 'HyperVManager.UiLogic.ps1')
+. (Join-Path $script:UiRoot 'HyperLaunchpad.Platform.ps1')
+. (Join-Path $script:UiRoot 'HyperLaunchpad.Core.ps1')
+. (Join-Path $script:UiRoot 'HyperLaunchpad.UiLogic.ps1')
 
 if (-not ('HvmButton' -as [type])) {
     Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
@@ -403,8 +403,8 @@ function Start-UiJob($Item, [string]$Action) {
     }
     $script:UiJobs[$key] = Start-Job -ArgumentList $script:UiRoot, $Item.Name, $Action, $script:UiConfig -ScriptBlock {
         param($root, $name, $action, $configFile)
-        . (Join-Path $root 'HyperVManager.Platform.ps1')
-        . (Join-Path $root 'HyperVManager.Core.ps1')
+        . (Join-Path $root 'HyperLaunchpad.Platform.ps1')
+        . (Join-Path $root 'HyperLaunchpad.Core.ps1')
         # settings, per-VM settings (pre-launch script, GPU switch) and the driver cache all come from config.json
         if ($action -eq 'On') { Start-HvmVm $name (Get-HvmConfig $configFile) }
         elseif ($action -eq 'Ssh') { Start-HvmVm $name (Get-HvmConfig $configFile) 'ssh' }    # same start, but attach over SSH
@@ -427,9 +427,9 @@ function Update-UiJobs {
 # An error from a background Start/Stop: a message box, or a tray balloon while the window is hidden in the tray
 function Show-UiError([string]$Message) {
     if ($script:MTray -and $script:UiForm -and -not $script:UiForm.Visible) {
-        $script:MTray.ShowBalloonTip(8000, 'Hyper-V Manager', $Message, [System.Windows.Forms.ToolTipIcon]::Error)
+        $script:MTray.ShowBalloonTip(8000, 'Hyper Launchpad', $Message, [System.Windows.Forms.ToolTipIcon]::Error)
     } else {
-        [void][System.Windows.Forms.MessageBox]::Show($Message, 'Hyper-V Manager', 'OK', 'Error')
+        [void][System.Windows.Forms.MessageBox]::Show($Message, 'Hyper Launchpad', 'OK', 'Error')
     }
 }
 
@@ -464,7 +464,7 @@ function Invoke-UiAction($Item, [string]$Key) {
             'create'  { [void](Show-UiEditDialog $null) }
             'edit'    { [void](Show-UiEditDialog $Item) }
         }
-    } catch { [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Hyper-V Manager', 'OK', 'Error') }
+    } catch { [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Hyper Launchpad', 'OK', 'Error') }
     Update-Ui -Force
 }
 
@@ -553,8 +553,8 @@ function Start-UiVmPoller {
     $shell = [powershell]::Create()
     [void]$shell.AddScript({
         param($root, $state)
-        . (Join-Path $root 'HyperVManager.Platform.ps1')
-        . (Join-Path $root 'HyperVManager.Core.ps1')
+        . (Join-Path $root 'HyperLaunchpad.Platform.ps1')
+        . (Join-Path $root 'HyperLaunchpad.Core.ps1')
         while (-not $state.Stop) {
             try { $state.Vms = @(Get-HvmVmList); $state.Error = $null } catch { $state.Error = $_.Exception.Message }
             $state.Stamp = Get-Date; $state.Ready = $true
@@ -584,8 +584,8 @@ function Start-UiConnPoller {
     $shell = [powershell]::Create()
     [void]$shell.AddScript({
         param($root, $state, $configFile)
-        . (Join-Path $root 'HyperVManager.Platform.ps1')
-        . (Join-Path $root 'HyperVManager.Core.ps1')
+        . (Join-Path $root 'HyperLaunchpad.Platform.ps1')
+        . (Join-Path $root 'HyperLaunchpad.Core.ps1')
         $wasActive = $false
         while (-not $state.Stop) {
             $seconds = 0
@@ -643,7 +643,7 @@ function Update-Ui([switch]$Force) {
         # the same problem repeats every refresh: tell the user once, not every 1.5 seconds
         if ($script:UiLastError -ne $_.Exception.Message) {
             $script:UiLastError = $_.Exception.Message
-            Show-UiError "The window could not refresh: $($_.Exception.Message)`n(Details are in $(Join-Path $env:TEMP 'hvm-ui-error.log'))"
+            Show-UiError "The window could not refresh: $($_.Exception.Message)`n(Details are in $(Join-Path $env:TEMP 'hyper-launchpad-error.log'))"
         }
     }
 }
@@ -655,7 +655,7 @@ function Assert-UiAdmin([string]$ScriptPath, [string]$ConfigFile) {
     if ($ConfigFile) { $argList += @('-ConfigFile', "`"$ConfigFile`"") }
     try { Start-Process powershell.exe -Verb RunAs -ArgumentList $argList }
     catch {         # the UAC prompt was declined (or elevation is not possible): say so instead of closing silently
-        [void][System.Windows.Forms.MessageBox]::Show("Hyper-V Manager needs administrator rights to manage virtual machines, so it cannot start.`n`n$($_.Exception.Message)", 'Hyper-V Manager', 'OK', 'Warning')
+        [void][System.Windows.Forms.MessageBox]::Show("Hyper Launchpad needs administrator rights to manage virtual machines, so it cannot start.`n`n$($_.Exception.Message)", 'Hyper Launchpad', 'OK', 'Warning')
     }
     exit
 }

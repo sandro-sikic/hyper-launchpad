@@ -1,4 +1,4 @@
-# The logic behind the Hyper-V Manager window that needs no Windows Forms: the model the window shows, the buttons of
+# The logic behind the Hyper Launchpad window that needs no Windows Forms: the model the window shows, the buttons of
 # a row, saved connections and per-VM settings in config.json, and the progress text of background jobs. It lives
 # apart from the ui\ files so it can be unit tested (tests\UiLogic.Tests.ps1) like the core.
 # The state it uses is set by Initialize-Ui: $script:UiConfig (the config file) and $script:UiJobs (the running
@@ -58,7 +58,7 @@ function Get-UiJobStatus([string]$Name) {
 
 # Notes an error or warning in the log file next to the temp files, for what the window cannot show right away
 function Write-UiLog([string]$Message) {
-    try { Add-Content -LiteralPath (Join-Path $env:TEMP 'hvm-ui-error.log') -Value "$(Get-Date -Format s) $Message" -ErrorAction Stop } catch { }
+    try { Add-Content -LiteralPath (Join-Path $env:TEMP 'hyper-launchpad-error.log') -Value "$(Get-Date -Format s) $Message" -ErrorAction Stop } catch { }
 }
 
 # The VM list for the window. Asking Hyper-V takes from 30 ms to well over half a second, and doing that on the

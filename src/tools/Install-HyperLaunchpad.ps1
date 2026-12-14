@@ -2,37 +2,37 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Installs Hyper-V Manager where only administrators can change it.
+    Installs Hyper Launchpad where only administrators can change it.
 
 .DESCRIPTION
-    Hyper-V Manager runs as administrator, so everything it loads and runs (its scripts, config.json and the
+    Hyper Launchpad runs as administrator, so everything it loads and runs (its scripts, config.json and the
     pre-launch scripts in it) runs as administrator too. In a folder your normal user account can write to, any
     program running as you could change those files and get its code run as administrator.
 
     This script copies the program to Program Files, and keeps the settings (config.json) in
-    %ProgramData%\HyperVManager. Both folders are made writable by administrators only; everybody else can only
+    %ProgramData%\HyperLaunchpad. Both folders are made writable by administrators only; everybody else can only
     read them. An installed copy finds its settings there by itself.
 
-    Run it from an elevated PowerShell:  .\src\tools\Install-HyperVManager.ps1
-    Undo it with src\tools\Uninstall-HyperVManager.ps1.
+    Run it from an elevated PowerShell:  .\src\tools\Install-HyperLaunchpad.ps1
+    Undo it with src\tools\Uninstall-HyperLaunchpad.ps1.
 
 .PARAMETER InstallDir
-    Where the program goes. Default: %ProgramFiles%\HyperVManager. (The settings only move to ProgramData when this
+    Where the program goes. Default: %ProgramFiles%\HyperLaunchpad. (The settings only move to ProgramData when this
     is under Program Files.)
 
 .PARAMETER DataDir
-    Where config.json goes. Default: %ProgramData%\HyperVManager.
+    Where config.json goes. Default: %ProgramData%\HyperLaunchpad.
 
 .PARAMETER ShortcutDir
-    Where the "Hyper-V Manager" shortcut is made. Default: the all-users Start Menu. Use -NoShortcut for none.
+    Where the "Hyper Launchpad" shortcut is made. Default: the all-users Start Menu. Use -NoShortcut for none.
 
 .PARAMETER NoShortcut
     Do not create the shortcut.
 #>
 [CmdletBinding()]
 param(
-    [string]$InstallDir = (Join-Path $env:ProgramFiles 'HyperVManager'),
-    [string]$DataDir = (Join-Path $env:ProgramData 'HyperVManager'),
+    [string]$InstallDir = (Join-Path $env:ProgramFiles 'HyperLaunchpad'),
+    [string]$DataDir = (Join-Path $env:ProgramData 'HyperLaunchpad'),
     [string]$ShortcutDir = (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'),
     [switch]$NoShortcut
 )
@@ -62,8 +62,8 @@ function Protect-Folder([string]$Path) {
     }
 }
 
-$runtime = @('Hyper-V Manager.exe', 'Hyper-V Manager.bat', 'README.md')                  # the program itself is the src folder, without its tests and tools
-$srcFiles = @('HyperVManager.ps1', 'HyperVManager.Core.ps1', 'HyperVManager.Platform.ps1', 'HyperVManager.UiLogic.ps1')
+$runtime = @('Hyper Launchpad.exe', 'Hyper Launchpad.bat', 'README.md')                  # the program itself is the src folder, without its tests and tools
+$srcFiles = @('HyperLaunchpad.ps1', 'HyperLaunchpad.Core.ps1', 'HyperLaunchpad.Platform.ps1', 'HyperLaunchpad.UiLogic.ps1')
 Write-Host "Installing to $InstallDir ..."
 if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -84,8 +84,8 @@ if (-not (Test-Path -LiteralPath $config) -and (Test-Path -LiteralPath $oldConfi
 Protect-Folder $DataDir
 
 # Pre-launch scripts that anybody can still change would undo the point of all this: say which ones
-. (Join-Path $InstallDir 'src\HyperVManager.Platform.ps1')
-. (Join-Path $InstallDir 'src\HyperVManager.Core.ps1')
+. (Join-Path $InstallDir 'src\HyperLaunchpad.Platform.ps1')
+. (Join-Path $InstallDir 'src\HyperLaunchpad.Core.ps1')
 if (Test-Path -LiteralPath $config) {
     foreach ($vm in (Read-HvmConfigFile $config).Vms) {
         if ($vm.PreLaunchScript -and (Test-Path -LiteralPath $vm.PreLaunchScript) -and -not (Test-HvmPathProtected $vm.PreLaunchScript)) {
@@ -97,13 +97,13 @@ if (Test-Path -LiteralPath $config) {
 if (-not $NoShortcut) {
     New-Item -ItemType Directory -Path $ShortcutDir -Force | Out-Null
     $shell = New-Object -ComObject WScript.Shell
-    $link = $shell.CreateShortcut((Join-Path $ShortcutDir 'Hyper-V Manager.lnk'))
-    $link.TargetPath = Join-Path $InstallDir $(if (Test-Path -LiteralPath (Join-Path $InstallDir 'Hyper-V Manager.exe')) { 'Hyper-V Manager.exe' } else { 'Hyper-V Manager.bat' })
+    $link = $shell.CreateShortcut((Join-Path $ShortcutDir 'Hyper Launchpad.lnk'))
+    $link.TargetPath = Join-Path $InstallDir $(if (Test-Path -LiteralPath (Join-Path $InstallDir 'Hyper Launchpad.exe')) { 'Hyper Launchpad.exe' } else { 'Hyper Launchpad.bat' })
     $link.WorkingDirectory = $InstallDir
-    $link.Description = 'Hyper-V Manager'
+    $link.Description = 'Hyper Launchpad'
     $link.IconLocation = (Join-Path $InstallDir 'src\assets\icon.ico') + ',0'
     $link.Save()
-    Write-Host "Shortcut: $(Join-Path $ShortcutDir 'Hyper-V Manager.lnk')"
+    Write-Host "Shortcut: $(Join-Path $ShortcutDir 'Hyper Launchpad.lnk')"
 }
 
 Write-Host ''

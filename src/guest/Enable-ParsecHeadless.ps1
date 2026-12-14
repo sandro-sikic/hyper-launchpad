@@ -234,7 +234,7 @@ function Test-PhParsecSignature([string]$Path) {
 function Get-PhLatestDependency {
     $repo = 'https://github.com/nomi-san/parsec-vdd/releases/download/'
     $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/nomi-san/parsec-vdd/releases/latest' -UseBasicParsing `
-        -Headers @{ 'User-Agent' = 'HyperVManagerHelper'; Accept = 'application/vnd.github+json' } -ErrorAction Stop
+        -Headers @{ 'User-Agent' = 'HyperLaunchpadHelper'; Accept = 'application/vnd.github+json' } -ErrorAction Stop
     $asset = @($r.assets | Where-Object { "$($_.name)" -like '*portable*.zip' })[0]
     if (-not $asset) { throw "The latest Parsec VDD release ($($r.tag_name)) has no portable zip." }
     $url = "$($asset.browser_download_url)"
@@ -353,7 +353,7 @@ function Get-PhStatus([string]$InstallDir, [string]$TaskName) {
     }
 }
 
-# The status lines the Hyper-V Manager Helper window shows.
+# The status lines the Hyper Launchpad Helper window shows.
 function Format-PhStatus($Status) {
     $vdd = if ($Status.VddVersion) { "Version $($Status.VddVersion) installed" } else { 'App not installed' }
     $vdd += if ($Status.Driver) { ', driver ready' } else { ', no driver' }

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Hyper-V Manager Helper: a small window, run INSIDE a VM, to set it up for Parsec.
+    Hyper Launchpad Helper: a small window, run INSIDE a VM, to set it up for Parsec.
 
 .DESCRIPTION
     - Parsec: downloads the installer from parsec.app and runs it (only when it is signed by Parsec).
@@ -10,7 +10,7 @@
     - Headless mode switch: on = password sign-in allowed, auto sign-in, and the task that keeps the Parsec VDD app
       running (see Enable-ParsecHeadless.ps1, which does the work); off = undo that.
 
-    Start it with "Hyper-V Manager Helper.bat" next to this file. It asks for administrator rights itself.
+    Start it with "Hyper Launchpad Helper.bat" next to this file. It asks for administrator rights itself.
 
 .PARAMETER Shot
     Draw the window into this PNG file and exit (no administrator rights needed; nothing is changed).
@@ -84,11 +84,11 @@ if (-not $Shot) { [void][PhWin]::SetProcessDPIAware() }
 
 # Single instance
 $createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, 'Global\HyperVManagerHelper-GUI', [ref]$createdNew)
+$mutex = New-Object System.Threading.Mutex($true, 'Global\HyperLaunchpadHelper-GUI', [ref]$createdNew)
 if (-not $createdNew -and -not $Shot) { return }
 
 function Clr([string]$Hex) { [System.Drawing.ColorTranslator]::FromHtml($Hex) }
-# Amber Charcoal, like Hyper-V Manager
+# Amber Charcoal, like Hyper Launchpad
 $T = @{
     Back = (Clr '#161411'); Surface = (Clr '#1f1c17'); Surface2 = (Clr '#2d2921'); Border = (Clr '#36312a'); Field = (Clr '#12100d')
     Text = (Clr '#f1ece2'); Muted = (Clr '#9a917f'); Accent = (Clr '#f5a524'); AccentFg = (Clr '#2a1c00'); Off = (Clr '#4a443a')
@@ -102,7 +102,7 @@ $form = New-Object System.Windows.Forms.Form
 $form.SuspendLayout()
 $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
 $form.AutoScaleMode = 'Dpi'
-$form.Text = 'Hyper-V Manager Helper'
+$form.Text = 'Hyper Launchpad Helper'
 $form.ClientSize = New-Object System.Drawing.Size(460, 478)
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
@@ -141,7 +141,7 @@ function New-ActionButton([string]$Text, $Card) {
     $b
 }
 
-[void](New-Label 'Hyper-V Manager Helper' 16 14 300 30 $fontTitle $T.Text $form)
+[void](New-Label 'Hyper Launchpad Helper' 16 14 300 30 $fontTitle $T.Text $form)
 [void](New-Label 'Parsec and virtual displays for this VM' 17 44 400 20 $font $T.Muted $form)
 
 $parsecCard = New-Card 76 'Parsec'
@@ -238,7 +238,7 @@ $switch.Add_Click({
     if ($switch.Checked) {
         $answer = [System.Windows.Forms.MessageBox]::Show($form,
             "Turn headless mode off?`n`nAuto sign-in is turned off and the task is deleted. Parsec VDD stays installed.",
-            'Hyper-V Manager Helper', 'YesNo', 'Question')
+            'Hyper Launchpad Helper', 'YesNo', 'Question')
         if ($answer -ne 'Yes') { return }
         Start-PhJob 'Turning headless mode off...' 'param($TaskName) Invoke-PhMain -Remove -TaskName $TaskName' @{ TaskName = $taskName }
     } else {

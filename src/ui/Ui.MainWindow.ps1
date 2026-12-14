@@ -1,4 +1,4 @@
-﻿# The Hyper-V Manager window: accordion with side cards (Hyper-V group and Custom group) and the edit / create dialog.
+﻿# The Hyper Launchpad window: accordion with side cards (Hyper-V group and Custom group) and the edit / create dialog.
 # The look comes from a theme (colors, radii, font) passed to Start-MainWindow; all behaviour is in Ui.Base.ps1.
 #   - title bar is themed through DWM (dark/light, caption + border color, rounded window)
 #   - Segoe Fluent Icons (outline glyphs), Segoe UI Variable text
@@ -397,7 +397,7 @@ $script:MPresetCustom = @{}      # setting key -> $true while its "Custom" butto
 # A toggle with Get and Set keeps its state outside config.json: Get reads it, Set applies it, and Reset leaves it alone.
 $script:MSettingGroups = @(
     @{ Title = 'Startup'; Items = @(
-        @{ Key = 'RunAtStartup'; Type = 'toggle'; Label = 'Run at startup'; Desc = 'Starts Hyper-V Manager when you sign in to Windows, with a Task Scheduler task that gives it administrator rights without a UAC prompt. Anything that can change this copy''s files then runs as administrator at every sign-in, so install it protected first (see Security).'; Get = { Test-HvmStartupTask }; Set = { param($On) Set-HvmStartupTask $On -ConfigFile $script:MConfigArg } }
+        @{ Key = 'RunAtStartup'; Type = 'toggle'; Label = 'Run at startup'; Desc = 'Starts Hyper Launchpad when you sign in to Windows, with a Task Scheduler task that gives it administrator rights without a UAC prompt. Anything that can change this copy''s files then runs as administrator at every sign-in, so install it protected first (see Security).'; Get = { Test-HvmStartupTask }; Set = { param($On) Set-HvmStartupTask $On -ConfigFile $script:MConfigArg } }
     ) },
     @{ Title = 'GPU pass-through'; Items = @(
         @{ Key = 'GpuFilter'; Type = 'presets'; Label = 'Graphics card'; Desc = 'Only host GPUs whose name contains this text are shared with the VMs. Pick your GPU maker, or Custom to type part of the GPU name (for example RTX 4070). Leave the Custom field empty to use every GPU.'; Options = @(@('NVIDIA', 'NVIDIA'), @('AMD', 'AMD'), @('Intel', 'Intel')) },
@@ -557,7 +557,7 @@ function Select-MainChoice([string]$Key, [string]$Value) {
 
 # The "Remove" button of the signing certificate setting
 function Invoke-MainRemoveSigningCert {
-    $answer = [System.Windows.Forms.MessageBox]::Show("Remove the local certificate that signs Remote Desktop files from this PC's certificate stores?`n`nWindows shows its security prompt for Remote Desktop files again until a file is signed with a new certificate.", 'Hyper-V Manager', 'YesNo', 'Question')
+    $answer = [System.Windows.Forms.MessageBox]::Show("Remove the local certificate that signs Remote Desktop files from this PC's certificate stores?`n`nWindows shows its security prompt for Remote Desktop files again until a file is signed with a new certificate.", 'Hyper Launchpad', 'YesNo', 'Question')
     if ($answer -ne 'Yes') { return }
     try { Set-MainStatus $(if ((Remove-HvmSigningCert) -gt 0) { 'Certificate removed' } else { 'There was no certificate to remove' }) }
     catch { Set-MainStatus "Could not remove it: $($_.Exception.Message)" $true }
@@ -567,7 +567,7 @@ function Invoke-MainRemoveSigningCert {
 function Get-MainInstallNote {
     $s = Get-HvmInstallStatus
     if ($s.ScriptsSafe -and $s.ConfigSafe) { return 'This copy and its settings file can only be changed by administrators.' }
-    'This copy or its settings file can be changed without administrator rights, and this app runs them as administrator. To protect them, install it with src\tools\Install-HyperVManager.ps1.'
+    'This copy or its settings file can be changed without administrator rights, and this app runs them as administrator. To protect them, install it with src\tools\Install-HyperLaunchpad.ps1.'
 }
 
 # A preset button of a 'presets' setting: a preset saves its value, Custom only shows the text field (the saved value
@@ -582,7 +582,7 @@ function Select-MainPreset([string]$Key, [string]$Value, [bool]$Custom) {
 }
 
 function Reset-MainSettings {
-    $answer = [System.Windows.Forms.MessageBox]::Show('Reset all settings on this page to their defaults?', 'Hyper-V Manager', 'YesNo', 'Question')
+    $answer = [System.Windows.Forms.MessageBox]::Show('Reset all settings on this page to their defaults?', 'Hyper Launchpad', 'YesNo', 'Question')
     if ($answer -eq 'Yes') { Restore-MainDefaults }
 }
 
@@ -808,7 +808,7 @@ function Add-MainSshFields($Dialog, [int]$X, [int]$Y, [int]$W, [bool]$WithUser, 
 
 # ---------- the edit dialogs ----------
 # One dialog for a Hyper-V VM (Show-UiVmDialog) and one for a saved connection (Show-UiConnectionDialog), built from
-# the same parts. What may be typed in is checked by the functions of HyperVManager.UiLogic.ps1.
+# the same parts. What may be typed in is checked by the functions of HyperLaunchpad.UiLogic.ps1.
 
 # Metrics shared by the dialogs: left edge, width, height of a captioned field, of a toggle row, and the space
 # above and below a divider line
@@ -1067,7 +1067,7 @@ function Exit-MainWindow {
     if ($script:UiJobs.Count -gt 0) {
         $answer = [System.Windows.Forms.MessageBox]::Show(
             'A VM is still being started or stopped. Quitting now could interrupt it (for example while its disk is mounted). Quit anyway?',
-            'Hyper-V Manager', 'YesNo', 'Warning')
+            'Hyper Launchpad', 'YesNo', 'Warning')
         if ($answer -ne 'Yes') { return }
     }
     $script:MExiting = $true
@@ -1085,7 +1085,7 @@ function Initialize-MainTray($Form, $T) {
     $menu.ShowImageMargin = $false
     $menu.Font = $script:MfBody
     $menu.ForeColor = $T.Text
-    $open = New-Object System.Windows.Forms.ToolStripMenuItem('Open Hyper-V Manager')
+    $open = New-Object System.Windows.Forms.ToolStripMenuItem('Open Hyper Launchpad')
     $open.Font = New-Object System.Drawing.Font($script:MfBody, [System.Drawing.FontStyle]::Bold)
     $open.Add_Click({ Show-MainWindow })
     $settings = New-Object System.Windows.Forms.ToolStripMenuItem('Settings')
@@ -1100,7 +1100,7 @@ function Initialize-MainTray($Form, $T) {
 
     $tray = New-Object System.Windows.Forms.NotifyIcon
     $tray.Icon = Get-MainAppIcon $true
-    $tray.Text = 'Hyper-V Manager'
+    $tray.Text = 'Hyper Launchpad'
     $tray.ContextMenuStrip = $menu
     $tray.Add_MouseClick({ param($s, $e) if ($e.Button -eq 'Left') { Show-MainWindow } })
     $tray.Visible = $true
@@ -1117,7 +1117,7 @@ function Initialize-MainTray($Form, $T) {
                 $script:MHintShown = $true
                 try {
                     if (-not (Test-MainTrayHintShown)) {
-                        $script:MTray.ShowBalloonTip(3000, 'Hyper-V Manager', 'Still running in the system tray. Right-click the icon and choose Quit to exit.', [System.Windows.Forms.ToolTipIcon]::Info)
+                        $script:MTray.ShowBalloonTip(3000, 'Hyper Launchpad', 'Still running in the system tray. Right-click the icon and choose Quit to exit.', [System.Windows.Forms.ToolTipIcon]::Info)
                         Set-MainTrayHintShown
                     }
                 } catch { }                             # a settings problem must never stop the window from closing

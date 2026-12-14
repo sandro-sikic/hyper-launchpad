@@ -25,8 +25,8 @@
     }
     $script:taskStubbed = @($script:taskStubs.Keys | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
     foreach ($n in $script:taskStubbed) { Set-Item -Path "function:global:$n" -Force -Value ([scriptblock]::Create($script:taskStubs[$n])) }
-    . (Join-Path $PSScriptRoot '..' 'HyperVManager.Platform.ps1')
-    . (Join-Path $PSScriptRoot '..' 'HyperVManager.Core.ps1')
+    . (Join-Path $PSScriptRoot '..' 'HyperLaunchpad.Platform.ps1')
+    . (Join-Path $PSScriptRoot '..' 'HyperLaunchpad.Core.ps1')
 
     function New-Cfg([hashtable]$Override = @{}) {
         $c = Get-HvmDefaultConfig
@@ -178,7 +178,7 @@ public static class HvmAbandonLock {
 }
 '@
         }
-        [HvmAbandonLock]::Take('Global\HyperVManager-Config')
+        [HvmAbandonLock]::Take('Global\HyperLaunchpad-Config')
         { Update-HvmConfigFile $script:f { param($data) } } | Should -Not -Throw
         Test-Path $script:f | Should -BeTrue
     }
@@ -1454,8 +1454,8 @@ Describe 'Get-HvmConfigPath' {
         Get-HvmConfigPath 'D:\tools\hvm\src' | Should -Be 'D:\tools\hvm\config.json'
     }
     It 'is in ProgramData for an installed copy, also from a subfolder' {
-        $root = Join-Path $env:ProgramFiles 'HyperVManager'
-        $expected = Join-Path $env:ProgramData 'HyperVManager\config.json'
+        $root = Join-Path $env:ProgramFiles 'HyperLaunchpad'
+        $expected = Join-Path $env:ProgramData 'HyperLaunchpad\config.json'
         Get-HvmConfigPath (Join-Path $root 'src') | Should -Be $expected
         Get-HvmConfigPath (Join-Path $root 'src\ui') | Should -Be $expected
     }
@@ -1464,7 +1464,7 @@ Describe 'Get-HvmConfigPath' {
     }
     It 'also treats the 32-bit Program Files as installed' {
         $x86 = ${env:ProgramFiles(x86)}
-        if ($x86) { Get-HvmConfigPath (Join-Path $x86 'HyperVManager') | Should -Be (Join-Path $env:ProgramData 'HyperVManager\config.json') }
+        if ($x86) { Get-HvmConfigPath (Join-Path $x86 'HyperLaunchpad') | Should -Be (Join-Path $env:ProgramData 'HyperLaunchpad\config.json') }
     }
 }
 
@@ -1976,7 +1976,7 @@ Describe 'Get-HvmStartupCommand' {
         $script:app = Join-Path $TestDrive "app $([guid]::NewGuid().ToString('N').Substring(0, 6))"
         $script:src = Join-Path $script:app 'src'
         New-Item -ItemType Directory -Path $script:src -Force | Out-Null
-        $script:exe = Join-Path $script:app 'Hyper-V Manager.exe'
+        $script:exe = Join-Path $script:app 'Hyper Launchpad.exe'
     }
     It 'runs the launcher exe when it is next to the src folder' {
         Set-Content -LiteralPath $script:exe -Value 'x'
@@ -1988,18 +1988,18 @@ Describe 'Get-HvmStartupCommand' {
     It 'runs the script with Windows PowerShell when there is no launcher' {
         $c = Get-HvmStartupCommand $script:src
         $c.Execute | Should -Be 'powershell.exe'
-        $c.Arguments | Should -Be "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$(Join-Path $script:src 'HyperVManager.ps1')`""
+        $c.Arguments | Should -Be "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$(Join-Path $script:src 'HyperLaunchpad.ps1')`""
         $c.WorkingDirectory | Should -Be $script:app
     }
     It 'passes a settings file on, through PowerShell, even when the launcher is there' {
         Set-Content -LiteralPath $script:exe -Value 'x'
         $c = Get-HvmStartupCommand $script:src 'D:\My Settings\config.json'
         $c.Execute | Should -Be 'powershell.exe'
-        $c.Arguments | Should -BeLike '*-File "*HyperVManager.ps1" -ConfigFile "D:\My Settings\config.json"'
+        $c.Arguments | Should -BeLike '*-File "*HyperLaunchpad.ps1" -ConfigFile "D:\My Settings\config.json"'
     }
     It 'quotes a script path with spaces' {
         $c = Get-HvmStartupCommand $script:src
-        $c.Arguments | Should -Match '-File "[^"]* [^"]*\\HyperVManager\.ps1"$'
+        $c.Arguments | Should -Match '-File "[^"]* [^"]*\\HyperLaunchpad\.ps1"$'
     }
     It 'does not take a folder named like the launcher for the launcher' {
         New-Item -ItemType Directory -Path $script:exe | Out-Null
@@ -2022,15 +2022,15 @@ Describe 'Get-HvmStartupCommand' {
             $src = Join-Path $app 'src'
             New-Item -ItemType Directory -Path $src -Force | Out-Null
             $withExe = $rng.Next(2) -eq 1
-            if ($withExe) { Set-Content -LiteralPath (Join-Path $app 'Hyper-V Manager.exe') -Value 'x' }
+            if ($withExe) { Set-Content -LiteralPath (Join-Path $app 'Hyper Launchpad.exe') -Value 'x' }
             $cfg = if ($rng.Next(2) -eq 1) { Join-Path $TestDrive "cfg $name.json" } else { '' }
             $c = Get-HvmStartupCommand $src $cfg
             $c.WorkingDirectory | Should -Be $app
             ($c.Arguments -match ' -ConfigFile ') | Should -Be ([bool]$cfg)
-            if ($withExe -and -not $cfg) { $c.Execute | Should -Be (Join-Path $app 'Hyper-V Manager.exe'); $c.Arguments | Should -Be '' }
+            if ($withExe -and -not $cfg) { $c.Execute | Should -Be (Join-Path $app 'Hyper Launchpad.exe'); $c.Arguments | Should -Be '' }
             else {
                 $c.Execute | Should -Be 'powershell.exe'
-                $c.Arguments | Should -BeLike "*-File `"$([WildcardPattern]::Escape((Join-Path $src 'HyperVManager.ps1')))`"*"
+                $c.Arguments | Should -BeLike "*-File `"$([WildcardPattern]::Escape((Join-Path $src 'HyperLaunchpad.ps1')))`"*"
                 ([regex]::Matches($c.Arguments, '"')).Count % 2 | Should -Be 0     # every quote is closed
             }
         }
@@ -2039,7 +2039,7 @@ Describe 'Get-HvmStartupCommand' {
 
 Describe 'Test-HvmStartupTask' {
     It 'is $true when the task exists' {
-        Mock Get-HvmScheduledTask { [pscustomobject]@{ TaskName = 'Hyper-V Manager' } }
+        Mock Get-HvmScheduledTask { [pscustomobject]@{ TaskName = 'Hyper Launchpad' } }
         Test-HvmStartupTask | Should -BeTrue
     }
     It 'is $false when there is no task' {
@@ -2053,7 +2053,7 @@ Describe 'Test-HvmStartupTask' {
     It 'looks for the task by its name' {
         Mock Get-HvmScheduledTask { $null }
         Test-HvmStartupTask | Out-Null
-        Should -Invoke Get-HvmScheduledTask -Times 1 -ParameterFilter { $Name -eq 'Hyper-V Manager' }
+        Should -Invoke Get-HvmScheduledTask -Times 1 -ParameterFilter { $Name -eq 'Hyper Launchpad' }
     }
     It 'returns a plain boolean' {
         Mock Get-HvmScheduledTask { [pscustomobject]@{} }
@@ -2074,7 +2074,7 @@ Describe 'Set-HvmStartupTask' {
     }
     It 'makes the task for the given user, running this copy' {
         Set-HvmStartupTask $true 'C:\App\src' '' 'PC\other'
-        Should -Invoke Register-HvmLogonTask -Times 1 -ParameterFilter { $Name -eq 'Hyper-V Manager' -and $User -eq 'PC\other' -and $Command.Execute -eq 'x:C:\App\src|' }
+        Should -Invoke Register-HvmLogonTask -Times 1 -ParameterFilter { $Name -eq 'Hyper Launchpad' -and $User -eq 'PC\other' -and $Command.Execute -eq 'x:C:\App\src|' }
         Should -Invoke Get-HvmCurrentUserName -Times 0
     }
     It 'uses the current user when none is given' {
@@ -2087,11 +2087,11 @@ Describe 'Set-HvmStartupTask' {
     }
     It 'defaults to the folder of the scripts' {
         Set-HvmStartupTask $true
-        Should -Invoke Get-HvmStartupCommand -Times 1 -ParameterFilter { $Root -and (Test-Path -LiteralPath (Join-Path $Root 'HyperVManager.Core.ps1')) }
+        Should -Invoke Get-HvmStartupCommand -Times 1 -ParameterFilter { $Root -and (Test-Path -LiteralPath (Join-Path $Root 'HyperLaunchpad.Core.ps1')) }
     }
     It 'removes the task when turned off, without making one' {
         Set-HvmStartupTask $false 'C:\App\src'
-        Should -Invoke Unregister-HvmScheduledTask -Times 1 -ParameterFilter { $Name -eq 'Hyper-V Manager' }
+        Should -Invoke Unregister-HvmScheduledTask -Times 1 -ParameterFilter { $Name -eq 'Hyper Launchpad' }
         Should -Invoke Register-HvmLogonTask -Times 0
         Should -Invoke Get-HvmCurrentUserName -Times 0
     }
@@ -2126,7 +2126,7 @@ Describe 'Set-HvmStartupTask' {
 Describe 'Get-HvmScheduledTask' {
     It 'returns the task with that name' {
         Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName } }
-        (Get-HvmScheduledTask 'Hyper-V Manager').TaskName | Should -Be 'Hyper-V Manager'
+        (Get-HvmScheduledTask 'Hyper Launchpad').TaskName | Should -Be 'Hyper Launchpad'
     }
     It 'returns nothing when there is no such task' {
         Mock Get-ScheduledTask { }
@@ -2179,10 +2179,10 @@ Describe 'Register-HvmLogonTask' {
         Should -Invoke New-ScheduledTaskSettingsSet -Times 1 -ParameterFilter { $AllowStartIfOnBatteries -and $DontStopIfGoingOnBatteries -and $ExecutionTimeLimit -eq [TimeSpan]::Zero -and $MultipleInstances -eq 'IgnoreNew' }
     }
     It 'registers the parts under the name, replacing an older task, and returns nothing' {
-        $out = Register-HvmLogonTask 'Hyper-V Manager' $script:cmd 'PC\me'
+        $out = Register-HvmLogonTask 'Hyper Launchpad' $script:cmd 'PC\me'
         $out | Should -BeNullOrEmpty
         Should -Invoke Register-ScheduledTask -Times 1 -ParameterFilter {
-            $TaskName -eq 'Hyper-V Manager' -and $Action -eq 'ACTION' -and $Trigger -eq 'TRIGGER' -and $Principal -eq 'PRINCIPAL' -and $Settings -eq 'SETTINGS' -and $Force -and $Description
+            $TaskName -eq 'Hyper Launchpad' -and $Action -eq 'ACTION' -and $Trigger -eq 'TRIGGER' -and $Principal -eq 'PRINCIPAL' -and $Settings -eq 'SETTINGS' -and $Force -and $Description
         }
     }
     It 'lets a failure to register through' {
@@ -2205,8 +2205,8 @@ Describe 'Unregister-HvmScheduledTask' {
     }
     It 'looks the task up quietly by its name' {
         Mock Get-ScheduledTask { Write-Error 'No MSFT_ScheduledTask objects found' }
-        $ErrorActionPreference = 'Stop'; { Unregister-HvmScheduledTask 'Hyper-V Manager' } | Should -Not -Throw
-        Should -Invoke Get-ScheduledTask -Times 1 -ParameterFilter { $TaskName -eq 'Hyper-V Manager' }
+        $ErrorActionPreference = 'Stop'; { Unregister-HvmScheduledTask 'Hyper Launchpad' } | Should -Not -Throw
+        Should -Invoke Get-ScheduledTask -Times 1 -ParameterFilter { $TaskName -eq 'Hyper Launchpad' }
     }
     It 'lets a failure to remove through' {
         Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'T' } }

@@ -1,4 +1,4 @@
-# Hyper-V manager GUI: a small window with two groups.
+# Hyper Launchpad GUI: a small window with two groups.
 #   Hyper-V group: every VM with a live screen preview, Start/Connect, SSH, Stop and Edit.
 #                  Start = run the VM's pre-launch script, prepare GPU acceleration (GPU-P adapter, host driver copy,
 #                  Remote Desktop tweaks) if the VM is off, start it, then attach (Remote Desktop).
@@ -19,8 +19,8 @@ if (-not $Shot) { Assert-UiAdmin $PSCommandPath $ConfigFile }
 # Single instance: a second launch just asks the running one to show its window
 if (-not $Shot) {
     $createdNew = $false
-    $script:mutex = New-Object System.Threading.Mutex($true, 'Global\HyperVManager-GUI', [ref]$createdNew)
-    $showEvent = New-Object System.Threading.EventWaitHandle($false, 'AutoReset', 'Global\HyperVManager-GUI-Show')
+    $script:mutex = New-Object System.Threading.Mutex($true, 'Global\HyperLaunchpad-GUI', [ref]$createdNew)
+    $showEvent = New-Object System.Threading.EventWaitHandle($false, 'AutoReset', 'Global\HyperLaunchpad-GUI-Show')
     if (-not $createdNew) { [void]$showEvent.Set(); exit }
     $showTimer = New-Object System.Windows.Forms.Timer
     $showTimer.Interval = 400
@@ -32,7 +32,7 @@ if (-not $Shot) {
 
 # Amber Charcoal
 $theme = @{
-    Name = 'Amber Charcoal'; Title = 'Hyper-V Manager'; Dark = $true
+    Name = 'Amber Charcoal'; Title = 'Hyper Launchpad'; Dark = $true
     Back = (Clr '#161411'); Surface = (Clr '#1f1c17'); Surface2 = (Clr '#2d2921'); Border = (Clr '#36312a'); Field = (Clr '#12100d')
     Text = (Clr '#f1ece2'); Muted = (Clr '#9a917f'); Accent = (Clr '#f5a524'); AccentFg = (Clr '#2a1c00')
     Run = (Clr '#a3e635'); Off = (Clr '#8d8574'); Warn = (Clr '#f5a524'); ThumbBack = (Clr '#0d0b09')

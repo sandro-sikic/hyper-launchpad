@@ -1,5 +1,5 @@
 # Thin wrappers around Windows-only .NET calls. Kept separate so the logic in
-# HyperVManager.Core.ps1 can be unit tested on any OS (tests mock these).
+# HyperLaunchpad.Core.ps1 can be unit tested on any OS (tests mock these).
 
 function Add-HvmCertToStore([string]$StoreName, $Cert) {
     $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($StoreName, 'LocalMachine')
@@ -55,7 +55,7 @@ function Register-HvmLogonTask([string]$Name, $Command, [string]$User) {
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
     $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-    [void](Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Starts Hyper-V Manager when you sign in (Settings > Run at startup).' -Force)
+    [void](Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Starts Hyper Launchpad when you sign in (Settings > Run at startup).' -Force)
 }
 
 # Removes a task (nothing happens when it is not there)
