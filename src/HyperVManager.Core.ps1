@@ -154,7 +154,7 @@ function Get-HvmConfig([string]$ConfigFile) {
 
 # Per-VM settings saved by the manager window (Edit): a pre-launch script, the GPU pass-through switch, the SSH
 # login and the Remote Desktop options (RdpUser, Fullscreen, Multimon, Clipboard, Microphone, Printers, Smartcards, Webauthn,
-# Drives). A VM without an entry (or an unreadable file) gets the defaults: no script, GPU pass-through on, the
+# Drives) and the peer ID of the Parsec host in the VM (ParsecPeerId, '' = none). A VM without an entry (or an unreadable file) gets the defaults: no script, GPU pass-through on, the
 # Get-HvmRdpDefaults options, and no SSH override (empty user / key, port 0, SshForwardAgent $null = use the global
 # SshUser / SshPort / SshKeyFile / SshForwardAgent).
 function Get-HvmVmSettings([string]$VMName, [string]$ConfigFile) {
@@ -163,9 +163,11 @@ function Get-HvmVmSettings([string]$VMName, [string]$ConfigFile) {
         PreLaunchScript = ''; Gpu = $true; SshUser = ''; SshPort = 0; SshKeyFile = ''; SshForwardAgent = $null
         RdpUser = $rdp.User; Fullscreen = $rdp.Fullscreen; Multimon = $rdp.Multimon; Clipboard = $rdp.Clipboard; Microphone = $rdp.Microphone
         Printers = $rdp.Printers; Smartcards = $rdp.Smartcards; Webauthn = $rdp.Webauthn; Drives = $rdp.Drives
+        ParsecPeerId = ''
     }
     $hit = @((Read-HvmConfigFile $ConfigFile).Vms | Where-Object { $_.Name -eq $VMName })[0]
     if ($hit) {
+        if ($hit.ParsecPeerId) { $settings.ParsecPeerId = "$($hit.ParsecPeerId)" }
         if ($null -ne $hit.RdpUser) { $settings.RdpUser = "$($hit.RdpUser)" }
         if ($null -ne $hit.Drives) { $settings.Drives = "$($hit.Drives)" }
         foreach ($flag in 'Fullscreen', 'Multimon', 'Clipboard', 'Microphone', 'Printers', 'Smartcards', 'Webauthn') {
@@ -789,6 +791,44 @@ function Connect-HvmSsh([string]$Address, [string]$User, [int]$Port, [string]$Ke
     Write-HvmLog "Opening SSH to $Address..."
     $launch = Get-HvmTerminalLaunch (Resolve-HvmTerminal $Terminal) $Address $User $Port $KeyFile $ForwardAgent
     Start-Process $launch.FilePath -ArgumentList $launch.ArgumentList
+}
+
+# ---------- Parsec ----------
+
+# Where Parsec may be installed: the per-computer and the per-user installer folders (looked up like a terminal, see Find-HvmTerminal)
+function Get-HvmParsecEntry {
+    [pscustomobject]@{ Id = 'parsec'; Name = 'Parsec'; Exe = 'parsecd.exe'; Paths = @('%ProgramFiles%\Parsec\parsecd.exe', '%APPDATA%\Parsec\parsecd.exe', '%LOCALAPPDATA%\Parsec\parsecd.exe') }
+}
+
+# The problem with a Parsec peer ID, or $null. Empty is fine (Parsec then only opens, with its list of computers).
+# A peer ID is letters and digits; it goes on the command line of parsecd.exe, so nothing else is accepted.
+function Get-HvmParsecPeerIdProblem([string]$PeerId) {
+    if (-not $PeerId) { return $null }
+    if ($PeerId -cnotmatch '^[A-Za-z0-9]{1,64}$') { return 'The Parsec peer ID must be letters and digits only (up to 64).' }
+    $null
+}
+
+# What to start for Parsec: parsecd.exe with peer_id=<id> to connect to that host at once, or without arguments to
+# only open Parsec
+function Get-HvmParsecLaunch([string]$Path, [string]$PeerId) {
+    [pscustomobject]@{ FilePath = $Path; ArgumentList = @(if ($PeerId) { "peer_id=$PeerId" }) }
+}
+
+# Opens Parsec and connects to the host with this peer ID (the Parsec host running in the VM or on the remote
+# computer). Without a peer ID Parsec only opens, showing the computers of the signed-in Parsec account.
+function Connect-HvmParsec([string]$PeerId) {
+    $problem = Get-HvmParsecPeerIdProblem $PeerId
+    if ($problem) { throw $problem }
+    $path = Find-HvmTerminal (Get-HvmParsecEntry)
+    if (-not $path) { throw 'Parsec was not found. Install it from https://parsec.app and try again.' }
+    $launch = Get-HvmParsecLaunch $path $PeerId
+    if ($PeerId) {
+        Write-HvmLog "Opening Parsec to peer $PeerId..."
+        Start-Process $launch.FilePath -ArgumentList $launch.ArgumentList
+    } else {
+        Write-HvmLog 'Opening Parsec...'
+        Start-Process $launch.FilePath
+    }
 }
 
 # Puts the Remote Desktop options of one VM or connection (Options has Fullscreen, Multimon, Clipboard, Microphone,

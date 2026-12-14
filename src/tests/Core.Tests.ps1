@@ -248,6 +248,18 @@ Describe 'Get-HvmVmSettings' {
     It 'defaults when no file is configured' {
         (Get-HvmVmSettings 'a' '').Gpu | Should -BeTrue
     }
+    It 'has no Parsec peer ID without a file, or for a VM without one' {
+        (Get-HvmVmSettings 'a' $script:f).ParsecPeerId | Should -Be ''
+        Set-Content $script:f '{"Vms":[{"Name":"a","Gpu":false},{"Name":"b","ParsecPeerId":""}]}'
+        (Get-HvmVmSettings 'a' $script:f).ParsecPeerId | Should -Be ''
+        (Get-HvmVmSettings 'b' $script:f).ParsecPeerId | Should -Be ''
+    }
+    It 'reads the Parsec peer ID of a VM, and only of that VM' {
+        Set-Content $script:f '{"Vms":[{"Name":"a","ParsecPeerId":"Abc123"},{"Name":"b"}]}'
+        (Get-HvmVmSettings 'a' $script:f).ParsecPeerId | Should -Be 'Abc123'
+        (Get-HvmVmSettings 'b' $script:f).ParsecPeerId | Should -Be ''
+        (Get-HvmVmSettings 'c' $script:f).ParsecPeerId | Should -Be ''
+    }
     It 'reads the entry of the VM' {
         Set-Content $script:f '{"Vms":[{"Name":"a","PreLaunchScript":"C:\\x.ps1","Gpu":false},{"Name":"b","PreLaunchScript":"","Gpu":true}]}'
         $a = Get-HvmVmSettings 'a' $script:f
@@ -1057,6 +1069,101 @@ Describe 'Get-HvmTerminalLaunch' {
             $encoded = ($l.ArgumentList -split ' ')[-1]
             [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded)) | Should -Be "& ssh.exe '-i' 'C:\it''s here\id' '--' 'h'"
         }
+    }
+}
+
+Describe 'Get-HvmParsecEntry' {
+    It 'looks for parsecd.exe' { (Get-HvmParsecEntry).Exe | Should -Be 'parsecd.exe' }
+    It 'knows the per-computer install folder' { (Get-HvmParsecEntry).Paths | Should -Contain '%ProgramFiles%\Parsec\parsecd.exe' }
+    It 'knows the per-user install folders' {
+        (Get-HvmParsecEntry).Paths | Should -Contain '%APPDATA%\Parsec\parsecd.exe'
+        (Get-HvmParsecEntry).Paths | Should -Contain '%LOCALAPPDATA%\Parsec\parsecd.exe'
+    }
+    It 'is found like a terminal: through PATH first' {
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\bin\parsecd.exe' } }
+        Find-HvmTerminal (Get-HvmParsecEntry) | Should -Be 'C:\bin\parsecd.exe'
+    }
+    It 'is not found when it is nowhere' {
+        Mock Get-Command { $null }; Mock Test-Path { $false }; Mock Get-HvmAppPath { $null }
+        Find-HvmTerminal (Get-HvmParsecEntry) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-HvmParsecPeerIdProblem' {
+    It 'accepts an empty or missing peer ID' {
+        Get-HvmParsecPeerIdProblem '' | Should -BeNullOrEmpty
+        Get-HvmParsecPeerIdProblem $null | Should -BeNullOrEmpty
+    }
+    It 'accepts letters and digits, from 1 up to 64 characters' -ForEach @(@{ P = 'a' }, @{ P = '7' }, @{ P = '2Abc9XyZ01' }, @{ P = ('Z' * 64) }) {
+        Get-HvmParsecPeerIdProblem $P | Should -BeNullOrEmpty
+    }
+    It 'refuses more than 64 characters' {
+        Get-HvmParsecPeerIdProblem ('a' * 65) | Should -BeLike '*letters and digits only*'
+    }
+    It 'refuses anything that could change the command line' -ForEach @(@{ P = 'a b' }, @{ P = 'a"b' }, @{ P = 'a&calc' }, @{ P = "a`r`nb" }, @{ P = 'peer_id=x' }, @{ P = 'a-b' }, @{ P = 'a.b' }, @{ P = ' ab' }) {
+        Get-HvmParsecPeerIdProblem $P | Should -Be 'The Parsec peer ID must be letters and digits only (up to 64).'
+    }
+    It 'refuses letters outside A-Z, even ones that look alike' -ForEach @(@{ P = 'café' }, @{ P = 'Ａbc' }, @{ P = 'ı1' }) {
+        Get-HvmParsecPeerIdProblem $P | Should -Not -BeNullOrEmpty
+    }
+    It 'is fine exactly for 1-64 letters and digits (property, 80 seeds)' -ForEach (1..80 | ForEach-Object { @{ Seed = $_ } }) {
+        $r = [System.Random]::new($Seed)
+        $good = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+        $bad = ' -_.;&|"''`$=/\:' + [char]10 + [char]9 + [char]0xE9
+        $id = -join (1..$r.Next(1, 70) | ForEach-Object { if ($r.Next(8) -eq 0) { $bad[$r.Next($bad.Length)] } else { $good[$r.Next($good.Length)] } })
+        $valid = ($id.Length -le 64) -and -not ($id.ToCharArray() | Where-Object { $good.IndexOf($_) -lt 0 })
+        [bool](Get-HvmParsecPeerIdProblem $id) | Should -Be (-not $valid) -Because "seed $Seed, '$id'"
+    }
+}
+
+Describe 'Get-HvmParsecLaunch' {
+    It 'connects to the peer with peer_id=' {
+        $l = Get-HvmParsecLaunch 'C:\P\parsecd.exe' 'Abc123'
+        $l.FilePath | Should -Be 'C:\P\parsecd.exe'
+        @($l.ArgumentList) | Should -Be @('peer_id=Abc123')
+    }
+    It 'only opens Parsec without a peer ID' {
+        $l = Get-HvmParsecLaunch 'C:\P\parsecd.exe' ''
+        @($l.ArgumentList).Count | Should -Be 0
+    }
+    It 'only opens Parsec for a missing peer ID' { @((Get-HvmParsecLaunch 'C:\P\parsecd.exe' $null).ArgumentList).Count | Should -Be 0 }
+    It 'keeps a path with spaces as it is' { (Get-HvmParsecLaunch 'C:\Program Files\Parsec\parsecd.exe' 'x').FilePath | Should -Be 'C:\Program Files\Parsec\parsecd.exe' }
+    It 'gives one peer_id argument for any valid peer ID (property, 40 seeds)' -ForEach (1..40 | ForEach-Object { @{ Seed = $_ } }) {
+        $r = [System.Random]::new($Seed)
+        $chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+        $id = -join (1..$r.Next(1, 65) | ForEach-Object { $chars[$r.Next($chars.Length)] })
+        $a = @((Get-HvmParsecLaunch 'p.exe' $id).ArgumentList)
+        $a.Count | Should -Be 1 -Because "seed $Seed"
+        $a[0] | Should -BeExactly "peer_id=$id" -Because "seed $Seed"
+    }
+}
+
+Describe 'Connect-HvmParsec' {
+    BeforeEach {
+        Mock Start-Process {}
+        Mock Find-HvmTerminal { 'C:\P\parsecd.exe' }
+    }
+    It 'starts parsecd.exe connected to the peer' {
+        Connect-HvmParsec 'Abc123'
+        Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -eq 'C:\P\parsecd.exe' -and @($ArgumentList) -join ',' -eq 'peer_id=Abc123' }
+    }
+    It 'only opens Parsec without a peer ID' {
+        Connect-HvmParsec ''
+        Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -eq 'C:\P\parsecd.exe' -and -not $ArgumentList }
+    }
+    It 'looks for Parsec in its install folders' {
+        Connect-HvmParsec ''
+        Should -Invoke Find-HvmTerminal -Times 1 -ParameterFilter { $Entry.Exe -eq 'parsecd.exe' }
+    }
+    It 'explains where to get Parsec when it is not installed' {
+        Mock Find-HvmTerminal { $null }
+        { Connect-HvmParsec 'Abc123' } | Should -Throw '*parsec.app*'
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'refuses a bad peer ID before looking for Parsec' -ForEach @(@{ P = 'a b' }, @{ P = 'a&calc' }, @{ P = ('a' * 65) }) {
+        { Connect-HvmParsec $P } | Should -Throw '*letters and digits only*'
+        Should -Invoke Find-HvmTerminal -Times 0
+        Should -Invoke Start-Process -Times 0
     }
 }
 
