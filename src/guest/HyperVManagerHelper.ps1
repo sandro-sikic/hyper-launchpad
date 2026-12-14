@@ -127,13 +127,13 @@ function New-Card([int]$Top, [string]$Title) {
         $e.Graphics.DrawRectangle($pen, 0, 0, $s.Width - 1, $s.Height - 1); $pen.Dispose() })
     $form.Controls.Add($p)
     [void](New-Label $Title 14 12 260 22 $fontBold $T.Text $p)
-    $status = New-Label '' 14 38 270 34 $font $T.Muted $p
+    $status = New-Label '' 14 38 232 34 $font $T.Muted $p
     @{ Panel = $p; Status = $status }
 }
 
 function New-ActionButton([string]$Text, $Card) {
     $b = New-Object System.Windows.Forms.Button
-    $b.Text = $Text; $b.SetBounds(290, 23, 124, 32)
+    $b.Text = $Text; $b.SetBounds(254, 23, 160, 32)
     $b.FlatStyle = 'Flat'; $b.FlatAppearance.BorderSize = 0
     $b.BackColor = $T.Accent; $b.ForeColor = $T.AccentFg; $b.Font = $fontBold; $b.Cursor = 'Hand'
     $b.FlatAppearance.MouseOverBackColor = (Clr '#ffb83d'); $b.FlatAppearance.MouseDownBackColor = (Clr '#d98e14')
@@ -145,9 +145,9 @@ function New-ActionButton([string]$Text, $Card) {
 [void](New-Label 'Parsec and virtual displays for this VM' 17 44 400 20 $font $T.Muted $form)
 
 $parsecCard = New-Card 76 'Parsec'
-$parsecButton = New-ActionButton 'Download Parsec' $parsecCard
+$parsecButton = New-ActionButton 'Download and install' $parsecCard
 $vddCard = New-Card 164 'Parsec VDD'
-$vddButton = New-ActionButton 'Download latest' $vddCard
+$vddButton = New-ActionButton 'Download and install' $vddCard
 $headlessCard = New-Card 252 'Headless mode'
 $switch = New-Object PhSwitch
 $switch.SetBounds(368, 27, 46, 24)
