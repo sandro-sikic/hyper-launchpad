@@ -198,15 +198,75 @@ function Test-PhDriverInstalled {
     $found.Count -gt 0
 }
 
-# Installs (or updates) the app into InstallDir and the driver if it is missing. Returns the path of the app.
+# "0.45.1", "v0.46" or "1" -> a [version]; $null when it is not a version.
+function ConvertTo-PhVersion([string]$Text) {
+    $t = "$Text".Trim().TrimStart('v', 'V')
+    if ($t -match '^\d+$') { $t += '.0' }
+    $v = $null
+    if ([version]::TryParse($t, [ref]$v)) { $v } else { $null }
+}
+
+# The version of the app in InstallDir (from the .version file written when it was installed), or $null.
+function Get-PhInstalledVersion([string]$InstallDir, $Dependency) {
+    if (-not $Dependency) { $Dependency = Get-PhDependency }
+    $marker = Join-Path $InstallDir '.version'
+    if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $Dependency.AppExe)) -or -not (Test-Path -LiteralPath $marker)) { return $null }
+    ConvertTo-PhVersion (Get-Content -LiteralPath $marker -Raw)
+}
+
+# The organization (O=) of a certificate subject, without quotes; $null when it has none.
+function Get-PhSubjectOrganization([string]$Subject) {
+    if ("$Subject" -match '(?:^|,)\s*O=(?:"((?:[^"]|"")*)"|([^,]*))') {
+        if ($Matches[1] -ne $null) { $Matches[1].Replace('""', '"') } else { $Matches[2].Trim() }
+    } else { $null }
+}
+
+# True when the file is validly signed by Parsec: the driver setup is signed by Parsec Cloud, Inc., the Parsec installer
+# by Unity Technologies SF (Unity owns Parsec).
+function Test-PhParsecSignature([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $s = Get-AuthenticodeSignature -LiteralPath $Path
+    "$($s.Status)" -eq 'Valid' -and (Get-PhSubjectOrganization "$($s.SignerCertificate.Subject)") -in @('Parsec Cloud, Inc.', 'Unity Technologies SF')
+}
+
+# The newest release on GitHub, as a dependency like Get-PhDependency. Its SHA-256 is the one GitHub publishes for the
+# file, when it publishes one.
+function Get-PhLatestDependency {
+    $repo = 'https://github.com/nomi-san/parsec-vdd/releases/download/'
+    $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/nomi-san/parsec-vdd/releases/latest' -UseBasicParsing `
+        -Headers @{ 'User-Agent' = 'ParsecHelper'; Accept = 'application/vnd.github+json' } -ErrorAction Stop
+    $asset = @($r.assets | Where-Object { "$($_.name)" -like '*portable*.zip' })[0]
+    if (-not $asset) { throw "The latest Parsec VDD release ($($r.tag_name)) has no portable zip." }
+    $url = "$($asset.browser_download_url)"
+    if (-not $url.StartsWith($repo, [StringComparison]::OrdinalIgnoreCase)) { throw "The latest release points somewhere unexpected: $url" }
+    $version = "$($r.tag_name)".Trim().TrimStart('v', 'V')
+    if (-not (ConvertTo-PhVersion $version)) { throw "The latest release has a tag that is not a version: '$($r.tag_name)'." }
+    $d = Get-PhDependency
+    $d.Version = $version
+    $d.Url = $url
+    $d.FileName = "$($asset.name)"
+    $d.Sha256 = if ("$($asset.digest)" -match '^sha256:([0-9a-fA-F]{64})$') { $Matches[1].ToUpperInvariant() } else { $null }
+    $d.DriverSetup = $null                                          # found in the zip after it is unpacked
+    $d
+}
+
+# The driver setup in InstallDir: the one the dependency names, or else the newest parsec-vdd-*.exe there.
+function Find-PhDriverSetup([string]$InstallDir, $Dependency) {
+    if ($Dependency.DriverSetup) { return (Join-Path $InstallDir $Dependency.DriverSetup) }
+    $found = @(Get-ChildItem -LiteralPath $InstallDir -Filter 'parsec-vdd-*.exe' -File -ErrorAction SilentlyContinue |
+        Sort-Object { ConvertTo-PhVersion ($_.BaseName -replace '^parsec-vdd-', '') } -Descending)
+    if ($found.Count) { $found[0].FullName } else { Join-Path $InstallDir 'parsec-vdd-*.exe' }
+}
+
+# Installs the app into InstallDir unless the same or a newer version is there, and the driver if it is missing.
+# Returns the path of the app.
 function Install-PhParsecVdd([string]$InstallDir, $Dependency) {
     if (-not $Dependency) { $Dependency = Get-PhDependency }
     $exe = Join-Path $InstallDir $Dependency.AppExe
-    $marker = Join-Path $InstallDir '.version'
-    $current = (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $marker) -and
-        ("$(Get-Content -LiteralPath $marker -Raw)".Trim() -eq $Dependency.Version)
-    if ($current) {
-        Write-Host "$($Dependency.Name) $($Dependency.Version) is already in $InstallDir."
+    $installed = Get-PhInstalledVersion $InstallDir $Dependency
+    $wanted = ConvertTo-PhVersion $Dependency.Version
+    if ($installed -and $wanted -and $installed -ge $wanted) {
+        Write-Host "$($Dependency.Name) $installed is already in $InstallDir."
     } else {
         $work = Join-Path ([IO.Path]::GetTempPath()) ("parsec-vdd-" + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -214,12 +274,16 @@ function Install-PhParsecVdd([string]$InstallDir, $Dependency) {
             $zip = Join-Path $work $Dependency.FileName
             Write-Host "Downloading $($Dependency.Name) $($Dependency.Version)..."
             Invoke-WebRequest -Uri $Dependency.Url -OutFile $zip -UseBasicParsing -ErrorAction Stop
-            if (-not (Test-PhSha256 $zip $Dependency.Sha256)) { throw "The download of $($Dependency.Url) does not match its pinned SHA-256; nothing was installed." }
+            if ($Dependency.Sha256) {
+                if (-not (Test-PhSha256 $zip $Dependency.Sha256)) { throw "The download of $($Dependency.Url) does not match its expected SHA-256; nothing was installed." }
+            } else {
+                Write-Warning "GitHub publishes no SHA-256 for $($Dependency.FileName); it was only checked by downloading it over HTTPS from GitHub."
+            }
             Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($Dependency.AppExe)) -ErrorAction SilentlyContinue | Stop-Process -Force
             New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
             Expand-Archive -LiteralPath $zip -DestinationPath $InstallDir -Force
-            Set-Content -LiteralPath $marker -Value $Dependency.Version
-            Write-Host "Installed $($Dependency.Name) to $InstallDir."
+            Set-Content -LiteralPath (Join-Path $InstallDir '.version') -Value $Dependency.Version
+            Write-Host "Installed $($Dependency.Name) $($Dependency.Version) to $InstallDir."
         } finally {
             Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -227,8 +291,9 @@ function Install-PhParsecVdd([string]$InstallDir, $Dependency) {
     if (Test-PhDriverInstalled) {
         Write-Host 'The Parsec Virtual Display driver is installed.'
     } else {
-        $setup = Join-Path $InstallDir $Dependency.DriverSetup
+        $setup = Find-PhDriverSetup $InstallDir $Dependency
         if (-not (Test-Path -LiteralPath $setup)) { throw "The driver setup $setup is missing. Run this again without -SkipInstall." }
+        if (-not (Test-PhParsecSignature $setup)) { throw "The driver setup $setup is not validly signed by Parsec; it was not run." }
         Write-Host 'Installing the Parsec Virtual Display driver...'
         $p = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
         if ($p.ExitCode -ne 0) { throw "The driver setup failed (exit code $($p.ExitCode))." }
@@ -237,6 +302,69 @@ function Install-PhParsecVdd([string]$InstallDir, $Dependency) {
     $exe
 }
 
+# Parsec itself (the client and host app), from its official download.
+function Get-PhParsecClient {
+    [pscustomobject]@{ Name = 'Parsec'; Url = 'https://builds.parsec.app/package/parsec-windows.exe'; FileName = 'parsec-windows.exe' }
+}
+
+# Where Parsec is installed (for all users or for this user), or $null.
+function Get-PhParsecClientPath {
+    foreach ($dir in @((Join-Path "$env:ProgramFiles" 'Parsec'), (Join-Path "$env:APPDATA" 'Parsec'))) {
+        $exe = Join-Path $dir 'parsecd.exe'
+        if (Test-Path -LiteralPath $exe) { return $exe }
+    }
+    $null
+}
+
+# Downloads the Parsec installer, checks it is signed by Parsec, and runs it (its own window asks the questions).
+function Install-PhParsecClient($Client) {
+    if (-not $Client) { $Client = Get-PhParsecClient }
+    $work = Join-Path ([IO.Path]::GetTempPath()) ("parsec-client-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $work -Force | Out-Null
+    try {
+        $setup = Join-Path $work $Client.FileName
+        Write-Host "Downloading $($Client.Name) from $($Client.Url)..."
+        Invoke-WebRequest -Uri $Client.Url -OutFile $setup -UseBasicParsing -ErrorAction Stop
+        if (-not (Test-PhParsecSignature $setup)) { throw "The downloaded $($Client.FileName) is not validly signed by Parsec; it was not run." }
+        Write-Host "Running the $($Client.Name) installer..."
+        $p = Start-Process -FilePath $setup -Wait -PassThru
+        if ($p.ExitCode -ne 0) { throw "The $($Client.Name) installer ended with exit code $($p.ExitCode)." }
+        Write-Host "The $($Client.Name) installer finished."
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# What is set up: the app and driver, Parsec, and whether headless mode (the task and auto sign-in) is on.
+function Get-PhStatus([string]$InstallDir, [string]$TaskName) {
+    if (-not $InstallDir) { $InstallDir = Join-Path $env:ProgramFiles 'ParsecVDisplay' }
+    if (-not $TaskName) { $TaskName = 'Parsec VDD (headless)' }
+    $wl = Get-ItemProperty -LiteralPath $script:PhWinlogonKey -ErrorAction SilentlyContinue
+    $task = [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
+    $auto = "$($wl.AutoAdminLogon)" -eq '1'
+    [pscustomobject]@{
+        VddVersion = Get-PhInstalledVersion $InstallDir
+        Driver     = [bool](Test-PhDriverInstalled)
+        Parsec     = Get-PhParsecClientPath
+        Task       = $task
+        AutoSignIn = $auto
+        User       = if ($auto -and $wl.DefaultUserName) { "$($wl.DefaultDomainName)\$($wl.DefaultUserName)".TrimStart('\') } else { $null }
+        Headless   = $task -and $auto
+    }
+}
+
+# The status lines the Parsec Helper window shows.
+function Format-PhStatus($Status) {
+    $vdd = if ($Status.VddVersion) { "Version $($Status.VddVersion) installed" } else { 'App not installed' }
+    $vdd += if ($Status.Driver) { ', driver ready' } else { ', no driver' }
+    $parsec = if ($Status.Parsec) { 'Installed' } else { 'Not installed' }
+    $who = if ($Status.User) { $Status.User } else { 'the saved user' }
+    $headless = if ($Status.Headless) { "On: signs in $who and keeps the app running" }
+        elseif ($Status.AutoSignIn) { 'Off (auto sign-in is on, but the task is missing)' }
+        elseif ($Status.Task) { 'Off (the task is there, but auto sign-in is off)' }
+        else { 'Off' }
+    [pscustomobject]@{ Vdd = $vdd; Parsec = $parsec; Headless = $headless }
+}
 # 0 lets a password sign in (and auto sign-in) work; 2 is the Windows default with "only allow Windows Hello sign-in".
 function Set-PhPasswordLess([ValidateSet(0, 2)][int]$Value) {
     if (-not (Test-Path -LiteralPath $script:PhPasswordLessKey)) { New-Item -Path $script:PhPasswordLessKey -Force | Out-Null }
@@ -341,6 +469,7 @@ function Invoke-PhMain {
         $Native
     )
     $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'                  # Invoke-WebRequest is much slower with its progress bar
     if (-not (Test-PhAdmin)) { throw 'Run this from an elevated PowerShell (Run as administrator).' }
     if (-not $Native) { $Native = Get-PhNative }
 

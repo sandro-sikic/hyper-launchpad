@@ -219,7 +219,9 @@ Describe 'Install-PhParsecVdd' {
         $install = Join-Path $dir 'app'
         Mock Invoke-WebRequest { Copy-Item -LiteralPath $script:releaseZip -Destination $OutFile }
         Mock Start-Process { [pscustomobject]@{ ExitCode = 0 } }
+        Mock Test-PhParsecSignature { $true }
         Mock Write-Host { }
+        Mock Write-Warning { }
     }
     It 'downloads, checks, unpacks the app and installs the missing driver' {
         $script:drv = 0
@@ -248,7 +250,7 @@ Describe 'Install-PhParsecVdd' {
     It 'refuses a download that does not match the pin, and installs nothing' {
         Mock Test-PhDriverInstalled { $false }
         $dep.Sha256 = '0' * 64
-        { Install-PhParsecVdd $install $dep } | Should -Throw '*does not match its pinned SHA-256*'
+        { Install-PhParsecVdd $install $dep } | Should -Throw '*does not match its expected SHA-256*'
         Test-Path $install | Should -BeFalse
         Should -Invoke Start-Process -Times 0
     }
@@ -262,7 +264,7 @@ Describe 'Install-PhParsecVdd' {
     It 'uses the pinned release when no dependency is given' {
         Mock Test-PhDriverInstalled { $false }
         Mock Invoke-WebRequest { Set-Content -LiteralPath $OutFile -Value 'not the release' }
-        { Install-PhParsecVdd $install } | Should -Throw "*$((Get-PhDependency).Url)*pinned SHA-256*"
+        { Install-PhParsecVdd $install } | Should -Throw "*$((Get-PhDependency).Url)*expected SHA-256*"
         Should -Invoke Invoke-WebRequest -ParameterFilter { $Uri -eq (Get-PhDependency).Url }
     }
     It 'stops a running app before replacing it' {
@@ -280,6 +282,41 @@ Describe 'Install-PhParsecVdd' {
     It 'fails when the driver is still missing after its setup' {
         Mock Test-PhDriverInstalled { $false }
         { Install-PhParsecVdd $install $dep } | Should -Throw '*adapter was not found*'
+    }
+    It 'does not replace a newer version with an older one' {
+        Mock Test-PhDriverInstalled { $true }
+        New-Item -ItemType Directory $install | Out-Null
+        Set-Content (Join-Path $install 'ParsecVDisplay.exe') 'newer'; Set-Content (Join-Path $install '.version') '0.46'
+        Install-PhParsecVdd $install $dep | Out-Null
+        Get-Content (Join-Path $install 'ParsecVDisplay.exe') | Should -Be 'newer'
+        Should -Invoke Invoke-WebRequest -Times 0
+    }
+    It 'installs over an app without a version file' {
+        Mock Test-PhDriverInstalled { $true }
+        New-Item -ItemType Directory $install | Out-Null
+        Set-Content (Join-Path $install 'ParsecVDisplay.exe') 'unknown'
+        Install-PhParsecVdd $install $dep | Out-Null
+        Get-Content (Join-Path $install 'ParsecVDisplay.exe') | Should -Be 'app'
+    }
+    It 'installs without a checksum when none is known, and warns' {
+        Mock Test-PhDriverInstalled { $true }
+        $dep.Sha256 = $null
+        Install-PhParsecVdd $install $dep | Out-Null
+        Get-Content (Join-Path $install '.version') | Should -Be '0.45.1'
+        Should -Invoke Write-Warning -Times 1 -ParameterFilter { $Message -like '*publishes no SHA-256*' }
+    }
+    It 'finds the driver setup in the zip when the dependency does not name it' {
+        $script:drv = 0
+        Mock Test-PhDriverInstalled { ($script:drv++) -gt 0 }
+        $dep.DriverSetup = $null
+        Install-PhParsecVdd $install $dep | Out-Null
+        Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -eq (Join-Path $install 'parsec-vdd-0.45.0.0.exe') }
+    }
+    It 'refuses to run a driver setup that is not signed by Parsec' {
+        Mock Test-PhDriverInstalled { $false }
+        Mock Test-PhParsecSignature { $false }
+        { Install-PhParsecVdd $install $dep } | Should -Throw '*not validly signed by Parsec*'
+        Should -Invoke Start-Process -Times 0
     }
     It 'fails when the driver setup is missing from the install folder' {
         Mock Test-PhDriverInstalled { $false }
