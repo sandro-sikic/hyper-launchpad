@@ -427,9 +427,13 @@ Describe 'Get-PhScreen' {
         $s.GetMode('\\.\NOSUCHDISPLAY99') | Should -BeNullOrEmpty
         $s.SetMode('\\.\NOSUCHDISPLAY99', 1920, 1080, 60) | Should -Be -1
     }
-    It 'reads the mode of the main display when there is one' {
-        $m = $s.GetMode($null)
-        if ($m) { $m.Count | Should -Be 3; $m[0] | Should -BeGreaterThan 0 } else { Set-ItResult -Inconclusive -Because 'this session has no display' }
+    It 'reads a display of this session as width, height and rate (an empty id finds any monitor)' {
+        $d = $s.Find('')
+        if ($d) {
+            $d | Should -Match '^\\\\\.\\DISPLAY\d+$'
+            $m = $s.GetMode($d)
+            $m.Count | Should -Be 3; $m[0] | Should -BeGreaterThan 0; $m[1] | Should -BeGreaterThan 0
+        } else { $s.Find('PSCCDD0') | Should -BeNullOrEmpty }
     }
 }
 
