@@ -18,6 +18,10 @@ A small desktop window (PowerShell + Windows Forms) for Hyper-V virtual machines
   in the tray or minimized.
 - **SSH:** opens in the terminal chosen in Settings (Windows Terminal, Command Prompt, PowerShell, WezTerm, ...).
 - **System tray:** closing the window only hides it; right-click the tray icon and choose Quit to exit.
+- **Run at startup:** *Settings > Startup* makes a Task Scheduler task, `Hyper-V Manager`, that starts the app with
+  administrator rights (and so without a UAC prompt) when you sign in. Turning it off deletes the task. It starts the
+  copy whose Settings turned it on; install the app protected first (see Security), since the task gives
+  administrator rights to whatever is in that copy's folder.
 
 ## Requirements
 
