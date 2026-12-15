@@ -125,7 +125,7 @@ function New-Card([int]$Top, [string]$Title, [int]$Height = 78) {
         $pen = New-Object System.Drawing.Pen($T.Border)
         $e.Graphics.DrawRectangle($pen, 0, 0, $s.Width - 1, $s.Height - 1); $pen.Dispose() })
     $form.Controls.Add($p)
-    [void](New-Label $Title 14 12 260 22 $fontBold $T.Text $p)
+    [void](New-Label $Title 14 12 232 22 $fontBold $T.Text $p)      # ends before the button at x 254, or it covers its corner
     $status = New-Label '' 14 38 232 34 $font $T.Muted $p
     @{ Panel = $p; Status = $status }
 }
