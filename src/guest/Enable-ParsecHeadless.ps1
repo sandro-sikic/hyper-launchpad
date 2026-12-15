@@ -473,13 +473,210 @@ function Install-PhParsecClient($Client) {
     }
 }
 
+# ---------- Virtual speakers: VB-CABLE ----------
+# A Hyper-V VM has no sound card: Remote Audio only exists inside a Remote Desktop session, and Parsec Virtual Audio is
+# only a microphone. Parsec streams what the default playback device plays, so the VM needs one that is always plugged
+# in. VB-CABLE (VB-Audio Virtual Cable) by VB-Audio Software (Vincent Burel), https://vb-cable.com, is a donationware
+# virtual audio cable; its "CABLE Input" playback device is that device. Its license does not allow building it into
+# another installer, so it is downloaded from vb-audio.com when asked for, and its own setup runs with its own window.
+
+# The pinned package. To update it, change all of these together (Sha256 is Get-FileHash of the downloaded zip).
+function Get-PhVbCable {
+    [pscustomobject]@{
+        Name     = 'VB-CABLE Virtual Audio Device'
+        Author   = 'VB-Audio Software (Vincent Burel)'
+        Website  = 'https://vb-cable.com'
+        Version  = '46'
+        Url      = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip'
+        FileName = 'VBCABLE_Driver_Pack46.zip'
+        Sha256   = 'BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90'
+        Setup    = 'VBCABLE_Setup_x64.exe'
+        Signer   = 'BUREL VINCENT Entrepreneur individuel'
+        Device   = 'CABLE Input'                                     # its playback device
+    }
+}
+
+# True when the file is validly signed by the author of VB-CABLE.
+function Test-PhVbCableSignature([string]$Path, $Dependency) {
+    if (-not $Dependency) { $Dependency = Get-PhVbCable }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $s = Get-AuthenticodeSignature -LiteralPath $Path
+    "$($s.Status)" -eq 'Valid' -and (Get-PhSubjectOrganization "$($s.SignerCertificate.Subject)") -eq $Dependency.Signer
+}
+
+# True when the VB-CABLE driver is installed (its device may only show after a restart).
+function Test-PhVbCableDriver {
+    @(Get-PnpDevice -Class MEDIA -ErrorAction SilentlyContinue | Where-Object {
+        @($_.HardwareID) -contains 'VBAudioVACWDM' -or "$($_.FriendlyName)" -like 'VB-Audio Virtual Cable*' }).Count -gt 0
+}
+
+# The Windows sound calls PowerShell has no command for: list the playback devices and make one the default. Returned
+# as an object so the tests can hand in a fake one.
+function Get-PhAudio {
+    if (-not ('ParsecHeadless.Audio' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+namespace ParsecHeadless {
+    public class PlaybackDevice { public string Id; public string Name; public bool IsDefault; }
+
+    [StructLayout(LayoutKind.Sequential)] struct PropertyKey { public Guid Fmt; public int Pid; }
+    [StructLayout(LayoutKind.Sequential)] struct PropVariant { public ushort Vt; public ushort R1, R2, R3; public IntPtr P; public IntPtr P2; }
+
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int GetAt(int index, out PropertyKey key);
+        [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant value);
+    }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice {
+        [PreserveSig] int Activate(ref Guid iid, int context, IntPtr param, out IntPtr result);
+        [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore store);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    }
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int Item(int index, out IMMDevice device);
+    }
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator {
+        [PreserveSig] int EnumAudioEndpoints(int flow, int stateMask, out IMMDeviceCollection devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice device);
+    }
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator { }
+
+    // The undocumented interface Windows' own sound settings use to set the default device.
+    [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig {
+        [PreserveSig] int GetMixFormat(IntPtr a, IntPtr b);
+        [PreserveSig] int GetDeviceFormat(IntPtr a, int b, IntPtr c);
+        [PreserveSig] int ResetDeviceFormat(IntPtr a);
+        [PreserveSig] int SetDeviceFormat(IntPtr a, IntPtr b, IntPtr c);
+        [PreserveSig] int GetProcessingPeriod(IntPtr a, int b, IntPtr c, IntPtr d);
+        [PreserveSig] int SetProcessingPeriod(IntPtr a, IntPtr b);
+        [PreserveSig] int GetShareMode(IntPtr a, IntPtr b);
+        [PreserveSig] int SetShareMode(IntPtr a, IntPtr b);
+        [PreserveSig] int GetPropertyValue(IntPtr a, IntPtr b, IntPtr c);
+        [PreserveSig] int SetPropertyValue(IntPtr a, IntPtr b, IntPtr c);
+        [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+    }
+    [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")] class PolicyConfigClient { }
+
+    public class Audio {
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant value);
+        const int Render = 0, Active = 1, Multimedia = 1, StringType = 31;
+
+        static string Name(IMMDevice device) {
+            IPropertyStore store;
+            if (device.OpenPropertyStore(0, out store) != 0) return "";
+            var key = new PropertyKey(); key.Fmt = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"); key.Pid = 14;
+            PropVariant v;
+            if (store.GetValue(ref key, out v) != 0) return "";
+            try { return v.Vt == StringType ? Marshal.PtrToStringUni(v.P) : ""; } finally { PropVariantClear(ref v); }
+        }
+
+        // The playback devices that are plugged in, and which one is the default.
+        public PlaybackDevice[] GetPlaybackDevices() {
+            var list = new List<PlaybackDevice>();
+            var e = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            string def = null;
+            IMMDevice d;
+            if (e.GetDefaultAudioEndpoint(Render, Multimedia, out d) == 0) d.GetId(out def);
+            IMMDeviceCollection all;
+            if (e.EnumAudioEndpoints(Render, Active, out all) != 0) return list.ToArray();
+            int n; all.GetCount(out n);
+            for (int i = 0; i < n; i++) {
+                IMMDevice x; if (all.Item(i, out x) != 0) continue;
+                string id; x.GetId(out id);
+                list.Add(new PlaybackDevice { Id = id, Name = Name(x), IsDefault = id == def });
+            }
+            return list.ToArray();
+        }
+
+        // Makes a device the default for every role (console, multimedia, communications); returns the HRESULT (0 = done).
+        public int SetDefault(string id) {
+            var p = (IPolicyConfig)new PolicyConfigClient();
+            for (int role = 0; role < 3; role++) { int r = p.SetDefaultEndpoint(id, role); if (r != 0) return r; }
+            return 0;
+        }
+    }
+}
+'@
+    }
+    New-Object ParsecHeadless.Audio
+}
+
+# The playback devices, each with Id, Name and IsDefault.
+function Get-PhPlaybackDevices($Audio) {
+    if (-not $Audio) { $Audio = Get-PhAudio }
+    @($Audio.GetPlaybackDevices())
+}
+
+# The state of the virtual speakers: whether the driver is there, the CABLE Input device (or $null) and the default
+# playback device (or $null).
+function Get-PhSpeakers($Audio) {
+    $devices = @(try { Get-PhPlaybackDevices $Audio } catch { })
+    $name = (Get-PhVbCable).Device
+    [pscustomobject]@{
+        Driver  = [bool](Test-PhVbCableDriver)
+        Cable   = @($devices | Where-Object { "$($_.Name)" -like "$name*" })[0]
+        Default = @($devices | Where-Object { $_.IsDefault })[0]
+    }
+}
+
+# Makes CABLE Input the default playback device. Returns $true when it is; $false when the device is not there yet.
+function Set-PhSpeakersDefault($Audio) {
+    if (-not $Audio) { $Audio = Get-PhAudio }
+    $s = Get-PhSpeakers $Audio
+    if (-not $s.Cable) {
+        Write-Warning $(if ($s.Driver) { 'VB-CABLE is installed, but its CABLE Input device is not there yet. Restart the VM, then click Make default.' }
+            else { 'VB-CABLE is not installed.' })
+        return $false
+    }
+    if ($s.Cable.IsDefault) { Write-Host "$($s.Cable.Name) is the default playback device."; return $true }
+    $code = $Audio.SetDefault($s.Cable.Id)
+    if ($code -ne 0) { throw ("Windows did not make {0} the default playback device (0x{1:X8})." -f $s.Cable.Name, $code) }
+    Write-Host "Made $($s.Cable.Name) the default playback device: Parsec now streams the VM's sound."
+    $true
+}
+
+# Downloads VB-CABLE from vb-audio.com, checks the zip and the author's signature, and runs its setup with its own window
+# (its license is shown there). Then makes CABLE Input the default playback device when it is already there.
+function Install-PhVbCable($Dependency, $Audio) {
+    if (-not $Dependency) { $Dependency = Get-PhVbCable }
+    $work = Join-Path ([IO.Path]::GetTempPath()) ("vb-cable-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $work -Force | Out-Null
+    try {
+        $zip = Join-Path $work $Dependency.FileName
+        Write-Host "Downloading $($Dependency.Name) (pack $($Dependency.Version)) by $($Dependency.Author) from vb-audio.com..."
+        Invoke-WebRequest -Uri $Dependency.Url -OutFile $zip -UseBasicParsing -ErrorAction Stop
+        if (-not (Test-PhSha256 $zip $Dependency.Sha256)) { throw "The download of $($Dependency.Url) does not match its expected SHA-256; it was not run." }
+        $dir = Join-Path $work 'pack'
+        Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+        $setup = Join-Path $dir $Dependency.Setup
+        if (-not (Test-PhVbCableSignature $setup $Dependency)) { throw "$($Dependency.Setup) is not validly signed by $($Dependency.Signer); it was not run." }
+        Write-Host "Running the VB-CABLE setup: click Install Driver in its window. VB-CABLE is donationware: $($Dependency.Website)"
+        Start-Process -FilePath $setup -WorkingDirectory $dir -Wait | Out-Null
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (-not (Test-PhVbCableDriver)) { throw 'The VB-CABLE setup finished, but its driver is not installed (was it cancelled?).' }
+    Write-Host 'VB-CABLE is installed.'
+    Set-PhSpeakersDefault $Audio | Out-Null
+}
+
 # ---------- Status ----------
 
-# What is set up: Parsec, ParsecVDA - Always Connected and its service, the driver, the virtual display and Hyper-V Video.
+# What is set up: Parsec, the virtual speakers, ParsecVDA - Always Connected and its service, the driver, the virtual
+# display and Hyper-V Video.
 function Get-PhStatus {
     $install = Get-PhInstall
     [pscustomobject]@{
         Parsec      = Get-PhParsecClientPath
+        Speakers    = Get-PhSpeakers
         Version     = if ($install) { $install.Version } else { $null }
         Service     = Get-PhServiceState
         Driver      = [bool](Test-PhDriverInstalled)
@@ -502,7 +699,16 @@ function Format-PhStatus($Status) {
     $display = if ($d) { 'Virtual display {0}x{1}@{2}{3}' -f $d.Width, $d.Height, $d.Hz, $(if ($d.Primary) { ' (main)' } else { ' (not the main display)' }) }
         elseif ($Status.Driver) { 'No virtual display, driver ready' } else { 'No virtual display, no driver' }
     $display += switch ("$($Status.HyperVVideo)") { 'On' { ', Hyper-V Video on' } 'Off' { ', Hyper-V Video off' } default { '' } }
-    [pscustomobject]@{ Parsec = $parsec; VirtualDisplay = $service; Display = $display }
+    $sp = $Status.Speakers
+    # SpeakersAction: what the speakers button does ('install', 'default' or $null when there is nothing to do)
+    if ($sp.Cable -and $sp.Cable.IsDefault) { $speakers = 'Installed, the default playback device'; $action = $null }
+    elseif ($sp.Cable) {
+        $speakers = 'Installed, but not the default playback device' + $(if ($sp.Default) { " (that is $($sp.Default.Name))" } else { '' })
+        $action = 'default'
+    }
+    elseif ($sp.Driver) { $speakers = 'Installed: restart the VM, then click Make default'; $action = 'default' }
+    else { $speakers = 'Not installed'; $action = 'install' }
+    [pscustomobject]@{ Parsec = $parsec; Speakers = $speakers; SpeakersAction = $action; VirtualDisplay = $service; Display = $display }
 }
 
 # ---------- Main ----------

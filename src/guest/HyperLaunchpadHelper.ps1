@@ -5,6 +5,9 @@
 
 .DESCRIPTION
     - Parsec: downloads the installer from parsec.app and runs it (only when it is signed by Parsec).
+    - Virtual speakers: downloads VB-CABLE (VB-Audio Virtual Cable, donationware by VB-Audio Software / Vincent Burel,
+      https://vb-cable.com) from vb-audio.com, runs its setup in its own window, and makes its CABLE Input the default
+      playback device, so Parsec has sound to stream.
     - Virtual display switch: on = installs ParsecVDA - Always Connected (a service that adds a Parsec virtual display
       at boot, before anybody signs in) with the Parsec Virtual Display driver, and makes that display the main one;
       off = uninstalls it (the driver stays). See Enable-ParsecHeadless.ps1, which does the work.
@@ -99,7 +102,7 @@ $form.SuspendLayout()
 $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
 $form.AutoScaleMode = 'Dpi'
 $form.Text = 'Hyper Launchpad Helper'
-$form.ClientSize = New-Object System.Drawing.Size(460, 434)
+$form.ClientSize = New-Object System.Drawing.Size(460, 560)
 $form.FormBorderStyle = 'FixedSingle'
 $form.MaximizeBox = $false
 $form.StartPosition = 'CenterScreen'
@@ -138,11 +141,23 @@ function New-ActionButton([string]$Text, $Card) {
 }
 
 [void](New-Label 'Hyper Launchpad Helper' 16 14 300 30 $fontTitle $T.Text $form)
-[void](New-Label 'Parsec and a virtual display for this VM' 17 44 400 20 $font $T.Muted $form)
+[void](New-Label 'Parsec, sound and a virtual display for this VM' 17 44 400 20 $font $T.Muted $form)
 
 $parsecCard = New-Card 76 'Parsec'
 $parsecButton = New-ActionButton 'Download and install' $parsecCard
-$displayCard = New-Card 164 'Virtual display' 108
+
+# Virtual speakers, with the attribution VB-CABLE's license asks for (its origin, and that it is donationware)
+$speakersCard = New-Card 164 'Virtual speakers' 114
+$speakersButton = New-ActionButton 'Download and install' $speakersCard
+$credit = New-Object System.Windows.Forms.LinkLabel
+$credit.Text = 'VB-CABLE by VB-Audio Software (Vincent Burel), vb-cable.com. Donationware: support the author.'
+$credit.SetBounds(14, 70, 400, 38); $credit.Font = $font; $credit.BackColor = [System.Drawing.Color]::Transparent
+$credit.ForeColor = $T.Muted; $credit.LinkColor = $T.Accent; $credit.ActiveLinkColor = (Clr '#ffb83d'); $credit.VisitedLinkColor = $T.Accent
+$credit.LinkArea = New-Object System.Windows.Forms.LinkArea($credit.Text.IndexOf('vb-cable.com'), 'vb-cable.com'.Length)
+$credit.Add_LinkClicked({ Start-Process 'https://vb-cable.com' })
+$speakersCard.Panel.Controls.Add($credit)
+
+$displayCard = New-Card 290 'Virtual display' 108
 $switch = New-Object PhSwitch
 $switch.SetBounds(368, 27, 46, 24)
 $switch.OnColor = $T.Accent; $switch.OffColor = $T.Off; $switch.KnobColor = $T.Text
@@ -153,7 +168,7 @@ $displayStatus = New-Label '' 14 76 400 22 $font $T.Muted $displayCard.Panel
 $log = New-Object System.Windows.Forms.TextBox
 $log.Multiline = $true; $log.ReadOnly = $true; $log.ScrollBars = 'Vertical'; $log.BorderStyle = 'None'
 $log.BackColor = $T.Field; $log.ForeColor = $T.Muted; $log.Font = $fontLog
-$log.SetBounds(16, 288, 428, 130)
+$log.SetBounds(16, 414, 428, 130)
 $form.Controls.Add($log)
 $form.ResumeLayout($false)
 
@@ -164,6 +179,10 @@ function Add-Log([string]$Line) {
 function Update-Status {
     $text = Format-PhStatus (Get-PhStatus)
     $parsecCard.Status.Text = $text.Parsec
+    $speakersCard.Status.Text = $text.Speakers
+    $script:SpeakersAction = $text.SpeakersAction
+    $speakersButton.Text = if ($text.SpeakersAction -eq 'default') { 'Make default' } else { 'Download and install' }
+    $speakersButton.Visible = [bool]$text.SpeakersAction
     $displayCard.Status.Text = $text.VirtualDisplay
     $displayStatus.Text = $text.Display
     $switch.Checked = $text.VirtualDisplay.StartsWith('On')
@@ -172,7 +191,7 @@ function Update-Status {
 
 function Set-Busy([bool]$Busy) {
     $script:Busy = $Busy
-    foreach ($c in $parsecButton, $switch) { $c.Enabled = -not $Busy }
+    foreach ($c in $parsecButton, $speakersButton, $switch) { $c.Enabled = -not $Busy }
     $form.UseWaitCursor = $Busy
 }
 
@@ -221,6 +240,11 @@ $timer.Add_Tick({
 
 $parsecButton.Add_Click({
     Start-PhJob 'Downloading Parsec from parsec.app...' 'Install-PhParsecClient'
+})
+
+$speakersButton.Add_Click({
+    if ($script:SpeakersAction -eq 'default') { Start-PhJob 'Making CABLE Input the default playback device...' 'Set-PhSpeakersDefault | Out-Null' }
+    else { Start-PhJob 'Installing VB-CABLE (VB-Audio Software, vb-cable.com)...' 'Install-PhVbCable' }
 })
 
 $switch.Add_Click({

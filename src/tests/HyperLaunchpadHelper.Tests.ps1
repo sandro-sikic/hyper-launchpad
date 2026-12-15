@@ -9,9 +9,17 @@ BeforeAll {
 
     function New-Status([hashtable]$Over = @{}) {
         $s = [ordered]@{ Parsec = 'C:\Program Files\Parsec\parsecd.exe'; Version = [version]'1.4.1'; Service = 'Running'; Driver = $true
-            Display = [pscustomobject]@{ Width = 1920; Height = 1080; Hz = 60; Primary = $true }; HyperVVideo = 'On'; Legacy = $false }
+            Display = [pscustomobject]@{ Width = 1920; Height = 1080; Hz = 60; Primary = $true }; HyperVVideo = 'On'; Legacy = $false
+            Speakers = (New-Speakers) }
         foreach ($k in $Over.Keys) { $s[$k] = $Over[$k] }
         [pscustomobject]$s
+    }
+
+    # The speakers part of the status: $Cable 'default', 'other' (installed, not the default) or $null
+    function New-Speakers([bool]$Driver = $true, [AllowNull()][string]$Cable = 'default', [AllowNull()][string]$Default = 'Speakers (Steam Streaming Speakers)') {
+        $c = if ($Cable) { [pscustomobject]@{ Id = 'c'; Name = 'CABLE Input (VB-Audio Virtual Cable)'; IsDefault = ($Cable -eq 'default') } }
+        $d = if ($Cable -eq 'default') { $c } elseif ($Default) { [pscustomobject]@{ Id = 'd'; Name = $Default; IsDefault = $true } }
+        [pscustomobject]@{ Driver = $Driver; Cable = $c; Default = $d }
     }
 }
 
@@ -194,6 +202,13 @@ Describe 'Get-PhStatus' {
         Mock Get-PhVirtualDisplay { [pscustomobject]@{ Device = '\\.\DISPLAY2'; Width = 2560; Height = 1440; Hz = 60; Primary = $true } }
         Mock Get-PhHyperVVideo { [pscustomobject]@{ ConfigManagerErrorCode = 0 } }
         Mock Get-PhLegacyTasks { @() }
+        Mock Get-PhSpeakers { [pscustomobject]@{ Driver = $true; Cable = [pscustomobject]@{ Name = 'CABLE Input'; IsDefault = $true }; Default = $null } }
+    }
+    It 'reports the virtual speakers' {
+        $s = Get-PhStatus
+        $s.Speakers.Driver | Should -BeTrue
+        $s.Speakers.Cable.Name | Should -Be 'CABLE Input'
+        Should -Invoke Get-PhSpeakers -Times 1
     }
     It 'reports everything set up' {
         $s = Get-PhStatus
@@ -251,6 +266,38 @@ Describe 'Format-PhStatus' {
     It 'describes a driver without a display, and no Hyper-V Video' {
         (Format-PhStatus (New-Status @{ Display = $null; HyperVVideo = $null })).Display | Should -Be 'No virtual display, driver ready'
         (Format-PhStatus (New-Status @{ HyperVVideo = 'Weird' })).Display | Should -Be 'Virtual display 1920x1080@60 (main)'
+    }
+    It 'describes speakers that are the default playback device, with nothing to do' {
+        $t = Format-PhStatus (New-Status)
+        $t.Speakers | Should -Be 'Installed, the default playback device'
+        $t.SpeakersAction | Should -BeNullOrEmpty
+    }
+    It 'names the default playback device when the cable is not it, and offers to make it the default' {
+        $t = Format-PhStatus (New-Status @{ Speakers = (New-Speakers -Cable 'other') })
+        $t.Speakers | Should -Be 'Installed, but not the default playback device (that is Speakers (Steam Streaming Speakers))'
+        $t.SpeakersAction | Should -Be 'default'
+        (Format-PhStatus (New-Status @{ Speakers = (New-Speakers -Cable 'other' -Default $null) })).Speakers | Should -Be 'Installed, but not the default playback device'
+    }
+    It 'asks for a restart when the driver is there but its device is not' {
+        $t = Format-PhStatus (New-Status @{ Speakers = (New-Speakers -Cable $null) })
+        $t.Speakers | Should -Be 'Installed: restart the VM, then click Make default'
+        $t.SpeakersAction | Should -Be 'default'
+    }
+    It 'offers to install the speakers when they are not there' {
+        foreach ($sp in (New-Speakers -Driver $false -Cable $null), $null) {
+            $t = Format-PhStatus (New-Status @{ Speakers = $sp })
+            $t.Speakers | Should -Be 'Not installed'
+            $t.SpeakersAction | Should -Be 'install'
+        }
+    }
+    It 'property: the speakers action is install, default or nothing, exactly by the state' {
+        $rng = New-Object Random 8
+        for ($i = 0; $i -lt 100; $i++) {
+            $driver = [bool]$rng.Next(2); $cable = @('default', 'other', $null)[$rng.Next(3)]
+            $a = (Format-PhStatus (New-Status @{ Speakers = (New-Speakers -Driver $driver -Cable $cable) })).SpeakersAction
+            $expected = if ($cable -eq 'default') { $null } elseif ($cable -or $driver) { 'default' } else { 'install' }
+            "$a" | Should -Be "$expected"
+        }
     }
     It 'property: VirtualDisplay starts with On exactly when the service runs (the window sets the switch from it)' {
         $rng = New-Object Random 3

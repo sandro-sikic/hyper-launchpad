@@ -751,6 +751,255 @@ Describe 'what older versions set up' {
     }
 }
 
+Describe 'Get-PhVbCable' {
+    BeforeAll { $d = Get-PhVbCable }
+    It 'pins the package from the official download site' {
+        $d.Url | Should -Be 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip'
+        $d.Url | Should -BeLike "*/$($d.FileName)"
+        $d.Url | Should -BeLike "*Pack$($d.Version).zip"
+    }
+    It 'has a 64-digit hex SHA-256' { $d.Sha256 | Should -Match '^[0-9A-F]{64}$' }
+    It 'credits VB-Audio Software (Vincent Burel) and links vb-cable.com' {
+        $d.Author | Should -Be 'VB-Audio Software (Vincent Burel)'
+        $d.Website | Should -Be 'https://vb-cable.com'
+    }
+    It 'names the 64-bit setup, its signer and its playback device' {
+        $d.Setup | Should -Be 'VBCABLE_Setup_x64.exe'
+        $d.Signer | Should -Be 'BUREL VINCENT Entrepreneur individuel'
+        $d.Device | Should -Be 'CABLE Input'
+    }
+    It 'returns a new object each time, so changing one does not change the pin' {
+        $a = Get-PhVbCable; $a.Sha256 = 'x'
+        (Get-PhVbCable).Sha256 | Should -Not -Be 'x'
+    }
+}
+
+Describe 'Test-PhVbCableSignature' {
+    BeforeAll {
+        $file = Join-Path $TestDrive 'VBCABLE_Setup_x64.exe'; Set-Content $file 'x'
+        function New-Sig([string]$Status, [string]$Subject) { [pscustomobject]@{ Status = $Status; SignerCertificate = [pscustomobject]@{ Subject = $Subject } } }
+        $real = 'CN=BUREL VINCENT Entrepreneur individuel, O=BUREL VINCENT Entrepreneur individuel, STREET=21 avenue des Marguerites, L=Eymet, C=FR'
+    }
+    It 'accepts the author signature, as on the real setup' {
+        Mock Get-AuthenticodeSignature { New-Sig 'Valid' $real }
+        Test-PhVbCableSignature $file | Should -BeTrue
+    }
+    It 'refuses a signature of another publisher' {
+        Mock Get-AuthenticodeSignature { New-Sig 'Valid' 'CN=x, O=Someone Else' }
+        Test-PhVbCableSignature $file | Should -BeFalse
+    }
+    It 'refuses the author name when the signature is not valid' {
+        foreach ($script:st in 'HashMismatch', 'NotTrusted', 'NotSigned') {
+            Mock Get-AuthenticodeSignature { New-Sig $script:st $real }
+            Test-PhVbCableSignature $file | Should -BeFalse
+        }
+    }
+    It 'uses the signer of the dependency it is given' {
+        Mock Get-AuthenticodeSignature { New-Sig 'Valid' 'O=Other Author' }
+        Test-PhVbCableSignature $file ([pscustomobject]@{ Signer = 'Other Author' }) | Should -BeTrue
+    }
+    It 'refuses a missing file or a folder without checking a signature' {
+        Mock Get-AuthenticodeSignature { New-Sig 'Valid' $real }
+        Test-PhVbCableSignature (Join-Path $TestDrive 'none.exe') | Should -BeFalse
+        Test-PhVbCableSignature $TestDrive | Should -BeFalse
+        Should -Invoke Get-AuthenticodeSignature -Times 0
+    }
+    It 'refuses a real unsigned file and a real file signed by Microsoft' {
+        Test-PhVbCableSignature $file | Should -BeFalse
+        Test-PhVbCableSignature (Join-Path $env:windir 'System32\reg.exe') | Should -BeFalse
+    }
+}
+
+Describe 'Test-PhVbCableDriver' {
+    It 'is true for a device with its hardware id' {
+        Mock Get-PnpDevice { [pscustomobject]@{ HardwareID = @('VBAudioVACWDM'); FriendlyName = 'x' } }
+        Test-PhVbCableDriver | Should -BeTrue
+    }
+    It 'is true for a device with its name' {
+        Mock Get-PnpDevice { [pscustomobject]@{ HardwareID = $null; FriendlyName = 'VB-Audio Virtual Cable' } }
+        Test-PhVbCableDriver | Should -BeTrue
+    }
+    It 'is false for other sound devices' {
+        Mock Get-PnpDevice { [pscustomobject]@{ HardwareID = @('ROOT\x'); FriendlyName = 'Parsec Virtual Audio' }; [pscustomobject]@{ HardwareID = @('y'); FriendlyName = 'Steam Streaming Speakers' } }
+        Test-PhVbCableDriver | Should -BeFalse
+    }
+    It 'is false without sound devices' {
+        Mock Get-PnpDevice { }
+        Test-PhVbCableDriver | Should -BeFalse
+    }
+    It 'asks for sound devices, also ones that need a restart' {
+        Mock Get-PnpDevice { }
+        Test-PhVbCableDriver | Out-Null
+        Should -Invoke Get-PnpDevice -ParameterFilter { $Class -eq 'MEDIA' -and -not $PresentOnly }
+    }
+}
+
+Describe 'Get-PhAudio' {
+    BeforeAll { $a = Get-PhAudio }
+    It 'compiles the helper type' { $a.GetType().FullName | Should -Be 'ParsecHeadless.Audio' }
+    It 'has GetPlaybackDevices and SetDefault' { ($a | Get-Member -Name GetPlaybackDevices, SetDefault).Count | Should -Be 2 }
+    It 'reuses the type when called again' { (Get-PhAudio).GetType() | Should -Be $a.GetType() }
+    It 'lists the playback devices of this computer, at most one of them the default' {
+        $list = @($a.GetPlaybackDevices())
+        @($list | Where-Object { $_.IsDefault }).Count | Should -BeLessOrEqual 1
+        foreach ($d in $list) { $d.Id | Should -Not -BeNullOrEmpty }
+    }
+    It 'refuses a device that does not exist (and changes nothing)' {
+        $a.SetDefault('{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}') | Should -Not -Be 0
+    }
+}
+
+Describe 'Get-PhPlaybackDevices and Get-PhSpeakers' {
+    BeforeAll {
+        function New-Dev([string]$Name, [bool]$Default = $false) { [pscustomobject]@{ Id = "id-$Name"; Name = $Name; IsDefault = $Default } }
+        function New-FakeAudio($Devices) {
+            $f = [pscustomobject]@{ Devices = $Devices; Set = @(); Code = 0 }
+            Add-Member -InputObject $f -MemberType ScriptMethod -Name GetPlaybackDevices -Value { $this.Devices }
+            Add-Member -InputObject $f -MemberType ScriptMethod -Name SetDefault -Value { param($id) $this.Set += $id; $this.Code }
+            $f
+        }
+    }
+    BeforeEach { Mock Test-PhVbCableDriver { $true } }
+    It 'lists the devices of the audio helper' {
+        $l = Get-PhPlaybackDevices (New-FakeAudio @((New-Dev 'A'), (New-Dev 'B' $true)))
+        $l.Count | Should -Be 2; $l[1].IsDefault | Should -BeTrue
+    }
+    It 'uses the real audio helper when none is given' {
+        Mock Get-PhAudio { New-FakeAudio @(New-Dev 'X') }
+        (Get-PhPlaybackDevices)[0].Name | Should -Be 'X'
+    }
+    It 'finds CABLE Input and the default device' {
+        $s = Get-PhSpeakers (New-FakeAudio @((New-Dev 'Speakers (Steam Streaming Speakers)' $true), (New-Dev 'CABLE Input (VB-Audio Virtual Cable)')))
+        $s.Driver | Should -BeTrue
+        $s.Cable.Name | Should -Be 'CABLE Input (VB-Audio Virtual Cable)'
+        $s.Default.Name | Should -Be 'Speakers (Steam Streaming Speakers)'
+    }
+    It 'does not take the 16-channel cable or a look-alike for CABLE Input' {
+        $s = Get-PhSpeakers (New-FakeAudio @((New-Dev 'CABLE In 16 Ch (VB-Audio Virtual Cable)'), (New-Dev 'My CABLE Input')))
+        $s.Cable | Should -BeNullOrEmpty
+    }
+    It 'has no cable and no default without devices, or when they cannot be read' {
+        $s = Get-PhSpeakers (New-FakeAudio @())
+        $s.Cable | Should -BeNullOrEmpty; $s.Default | Should -BeNullOrEmpty
+        Mock Get-PhPlaybackDevices { throw 'no audio' }
+        (Get-PhSpeakers (New-FakeAudio @())).Cable | Should -BeNullOrEmpty
+    }
+    It 'reports a driver without its device (before the restart)' {
+        $s = Get-PhSpeakers (New-FakeAudio @(New-Dev 'Speakers' $true))
+        $s.Driver | Should -BeTrue; $s.Cable | Should -BeNullOrEmpty
+    }
+    It 'property: Cable is the first device whose name starts with CABLE Input, Default the one marked default' {
+        $rng = New-Object Random 46
+        $names = @('CABLE Input (VB-Audio Virtual Cable)', 'CABLE In 16 Ch (VB-Audio Virtual Cable)', 'Speakers (Steam Streaming Speakers)', 'Remote Audio', 'CABLE Input 2')
+        for ($i = 0; $i -lt 100; $i++) {
+            $n = $rng.Next(0, 5); $def = $rng.Next(-1, $n)
+            $devs = @(for ($j = 0; $j -lt $n; $j++) { New-Dev "$($names[$rng.Next($names.Count)])#$j" ($j -eq $def) })
+            $s = Get-PhSpeakers (New-FakeAudio $devs)
+            $expected = @($devs | Where-Object { $_.Name -like 'CABLE Input*' })[0]
+            "$($s.Cable.Id)" | Should -Be "$($expected.Id)"
+            "$($s.Default.Id)" | Should -Be "$(@($devs | Where-Object IsDefault)[0].Id)"
+        }
+    }
+
+    Context 'Set-PhSpeakersDefault' {
+        BeforeEach { Mock Write-Host { }; Mock Write-Warning { } }
+        It 'makes CABLE Input the default' {
+            $a = New-FakeAudio @((New-Dev 'Speakers' $true), (New-Dev 'CABLE Input (VB-Audio Virtual Cable)'))
+            Set-PhSpeakersDefault $a | Should -BeTrue
+            $a.Set | Should -Be @('id-CABLE Input (VB-Audio Virtual Cable)')
+            Should -Invoke Write-Host -ParameterFilter { "$Object" -like 'Made CABLE Input*default*Parsec*' }
+        }
+        It 'leaves it when it is the default already' {
+            $a = New-FakeAudio @(New-Dev 'CABLE Input (VB-Audio Virtual Cable)' $true)
+            Set-PhSpeakersDefault $a | Should -BeTrue
+            $a.Set.Count | Should -Be 0
+        }
+        It 'asks for a restart when the driver is there but the device is not' {
+            Set-PhSpeakersDefault (New-FakeAudio @()) | Should -BeFalse
+            Should -Invoke Write-Warning -ParameterFilter { $Message -like '*Restart the VM*Make default*' }
+        }
+        It 'says when VB-CABLE is not installed' {
+            Mock Test-PhVbCableDriver { $false }
+            Set-PhSpeakersDefault (New-FakeAudio @()) | Should -BeFalse
+            Should -Invoke Write-Warning -ParameterFilter { $Message -eq 'VB-CABLE is not installed.' }
+        }
+        It 'fails with the code Windows gives' {
+            $a = New-FakeAudio @(New-Dev 'CABLE Input')
+            $a.Code = -2147023728
+            { Set-PhSpeakersDefault $a } | Should -Throw '*did not make CABLE Input the default*0x80070490*'
+        }
+        It 'uses the real audio helper when none is given' {
+            Mock Get-PhAudio { New-FakeAudio @(New-Dev 'CABLE Input' $true) }
+            Set-PhSpeakersDefault | Should -BeTrue
+            Should -Invoke Get-PhAudio -Times 1
+        }
+    }
+}
+
+Describe 'Install-PhVbCable' {
+    BeforeEach {
+        $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory (Join-Path $dir 'content') -Force | Out-Null
+        Set-Content (Join-Path $dir 'content\VBCABLE_Setup_x64.exe') 'setup'
+        Set-Content (Join-Path $dir 'content\readme.txt') 'readme'
+        $zip = Join-Path $dir 'pack.zip'
+        Compress-Archive -Path (Join-Path $dir 'content\*') -DestinationPath $zip
+        $script:zip = $zip
+        $dep = Get-PhVbCable
+        $dep.Url = 'https://example.invalid/pack.zip'
+        $dep.Sha256 = (Get-FileHash $zip -Algorithm SHA256).Hash
+        $script:driver = $false
+        Mock Invoke-WebRequest { Copy-Item -LiteralPath $script:zip -Destination $OutFile }
+        Mock Test-PhVbCableSignature { $true }
+        Mock Start-Process { $script:driver = $true }
+        Mock Test-PhVbCableDriver { $script:driver }
+        Mock Set-PhSpeakersDefault { $true }
+        Mock Write-Host { }
+    }
+    It 'downloads, checks, unpacks and runs the setup with its own window, then makes the cable the default' {
+        Install-PhVbCable $dep
+        Should -Invoke Test-PhVbCableSignature -ParameterFilter { $Path -like '*\pack\VBCABLE_Setup_x64.exe' }
+        Should -Invoke Start-Process -Times 1 -ParameterFilter { $FilePath -like '*\pack\VBCABLE_Setup_x64.exe' -and $Wait -and -not $ArgumentList -and $WorkingDirectory -like '*\pack' }
+        Should -Invoke Set-PhSpeakersDefault -Times 1
+    }
+    It 'credits the author and says it is donationware' {
+        Install-PhVbCable $dep
+        Should -Invoke Write-Host -ParameterFilter { "$Object" -like '*by VB-Audio Software (Vincent Burel)*' }
+        Should -Invoke Write-Host -ParameterFilter { "$Object" -like '*donationware*https://vb-cable.com*' }
+    }
+    It 'uses the pinned package when no dependency is given' {
+        Mock Invoke-WebRequest { Set-Content -LiteralPath $OutFile -Value 'not the package' }
+        { Install-PhVbCable } | Should -Throw "*$((Get-PhVbCable).Url)*expected SHA-256*"
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'refuses a download that does not match the pin' {
+        $dep.Sha256 = '0' * 64
+        { Install-PhVbCable $dep } | Should -Throw '*does not match its expected SHA-256*'
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'refuses a setup that is not signed by the author' {
+        Mock Test-PhVbCableSignature { $false }
+        { Install-PhVbCable $dep } | Should -Throw '*not validly signed by BUREL VINCENT*'
+        Should -Invoke Start-Process -Times 0
+    }
+    It 'fails when the setup was cancelled (no driver afterwards)' {
+        Mock Start-Process { }
+        { Install-PhVbCable $dep } | Should -Throw '*driver is not installed*cancelled*'
+        Should -Invoke Set-PhSpeakersDefault -Times 0
+    }
+    It 'removes its download folder, also when the download fails' {
+        $before = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'vb-cable-*' -Directory).Count
+        Install-PhVbCable $dep
+        Mock Invoke-WebRequest { throw 'offline' }
+        { Install-PhVbCable $dep } | Should -Throw '*offline*'
+        @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'vb-cable-*' -Directory).Count | Should -Be $before
+    }
+    It 'passes the audio helper on' {
+        Install-PhVbCable $dep ([pscustomobject]@{ A = 1 })
+        Should -Invoke Set-PhSpeakersDefault -ParameterFilter { $Audio.A -eq 1 }
+    }
+}
+
 Describe 'Invoke-PhMain' {
     BeforeEach {
         Mock Test-PhAdmin { $true }
