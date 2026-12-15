@@ -141,18 +141,37 @@ and run the .bat file there. It asks for administrator rights itself.
 
 - **Parsec > Download and install:** downloads the installer from `builds.parsec.app` and runs it, but only when it is validly
   signed by Parsec (its publisher is Unity Technologies SF, which owns Parsec).
+- **Virtual speakers > Download and install:** installs VB-CABLE for sound (see [Sound in Parsec](#sound-in-parsec-vb-cable)),
+  then makes its *CABLE Input* the default playback device. When the device only shows after a restart, the button
+  becomes **Make default**.
 - **Virtual display switch:** on runs the steps above; off uninstalls ParsecVDA - Always Connected.
 
 Each card shows what is installed (the virtual display card also shows the display's mode, whether it is the main
 display, and whether Hyper-V Video is on), and a log at the bottom shows each step.
+
+### Sound in Parsec (VB-CABLE)
+
+Parsec streams what the VM's default playback device plays, and a Hyper-V VM has none that stays plugged in: *Remote
+Audio* only exists inside a Remote Desktop session, *Parsec Virtual Audio* is only a microphone, and *Steam Streaming
+Speakers* only work while Steam streams. A virtual audio cable gives it one.
+
+**VB-CABLE** (VB-Audio Virtual Cable) is made by **VB-Audio Software (Vincent Burel)**: <https://vb-cable.com>. It is
+**donationware**; if it is useful to you, please support the author there. Its license allows sharing the package as
+is, but not building it into another installer, so Hyper Launchpad does not ship or silently install it: the helper
+downloads the official package from `download.vb-audio.com` when you click, checks its SHA-256 and that its setup is
+validly signed by the author (BUREL VINCENT), and runs that setup with its own window, where you install it. Afterwards
+it makes *CABLE Input* the default playback device, so its sound goes to Parsec. VB-CABLE asks for a restart to finish
+installing; if *CABLE Input* only shows after it, click **Make default** then. To remove it, run its setup again and
+choose *Remove Driver*.
 
 ### Dependencies
 
 | Dependency | Version | Pinned in |
 |------------|---------|-----------|
 | [ParsecVDA - Always Connected](https://github.com/timminator/ParsecVDA-Always-Connected) (`ParsecVDA.-.Always.Connected-v1.4.1-setup-x64.exe`, which brings the Parsec VDD driver setup) | 1.4.1 | `Get-PhDependency` in `src\guest\Enable-ParsecHeadless.ps1` (URL and SHA-256; the download is refused if it does not match) |
+| [VB-CABLE](https://vb-cable.com) by VB-Audio Software (Vincent Burel), donationware (`VBCABLE_Driver_Pack46.zip`, setup signed by BUREL VINCENT) | Pack 46 | `Get-PhVbCable` in `src\guest\Enable-ParsecHeadless.ps1` (URL and SHA-256; the setup must also be signed by its author) |
 
-To update it, change the version, URL, file name and SHA-256 there together.
+To update one, change its version, URL, file name and SHA-256 there together.
 ## Tests
 
 The tests need **PowerShell 7** (`pwsh`) and **Pester 5** (Windows ships Pester 3):
